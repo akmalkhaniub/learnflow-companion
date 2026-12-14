@@ -255,6 +255,113 @@ test('Chapter buttons that replace content in place can resume without a URL cha
   assert.equal(pending, null);
 });
 
+test('Long notes avoid the data-URL cap and short notes still round-trip', async () => {
+  const docs = await import('../src/utils/document_text.js');
+  const shortUrl = docs.textToDownloadUrl('Hello lesson');
+  assert.equal(docs.prefersBlobDownload('Hello lesson', 100), false);
+  const bytes = Uint8Array.from(atob(shortUrl.split(',')[1]), char => char.charCodeAt(0));
+  assert.equal(new TextDecoder().decode(bytes), 'Hello lesson');
+  assert.equal(docs.prefersBlobDownload('a'.repeat(200), 100), true);
+});
+
+test('History export keeps the longer article and drops text from old visits', async () => {
+  const docs = await import('../src/utils/document_text.js');
+  const first = docs.rememberVisit([], {
+    title: 'Chapter',
+    url: 'https://example.test/chapter',
+    siteType: 'generic',
+    timestamp: 1,
+    content: 'Short excerpt'
+  });
+  const richer = docs.rememberVisit(first, {
+    title: 'Chapter',
+    url: 'https://example.test/chapter#section',
+    siteType: 'generic',
+    timestamp: 2,
+    content: 'The full archived article explains the lesson in detail.'
+  });
+  assert.equal(richer.length, 1);
+  assert.match(richer[0].content, /full archived article/);
+  const thinner = docs.rememberVisit(richer, {
+    title: 'Chapter',
+    url: 'https://example.test/chapter',
+    timestamp: 3,
+    content: 'Short excerpt'
+  });
+  assert.match(thinner[0].content, /full archived article/);
+  let history = [];
+  for (let index = 0; index < 85; index++) {
+    history = docs.rememberVisit(history, {
+      title: `Page ${index}`,
+      url: `https://example.test/p/${index}`,
+      timestamp: index,
+      content: `Article body ${index}`
+    });
+  }
+  assert.equal(history[0].content, 'Article body 84');
+  assert.equal(history[80].content, undefined);
+});
+
+test('Thin saves gain PDF and Google Docs text without replacing a full note', async () => {
+  const docs = await import('../src/utils/document_text.js');
+  const zlib = require('node:zlib');
+  const plain = 'BT (Hello from the PDF page.) Tj ET';
+  const plainPdf = `%PDF-1.4\n1 0 obj\n<< /Length ${plain.length} >>\nstream\n${plain}\nendstream\nendobj\n%%EOF`;
+  assert.match(await docs.extractPdfText(new TextEncoder().encode(plainPdf)), /Hello from the PDF page/);
+
+  const source = 'BT (Compressed page sentence.) Tj ET';
+  const compressed = zlib.deflateSync(Buffer.from(source));
+  const header = `%PDF-1.4\n1 0 obj\n<< /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`;
+  const pdf = Buffer.concat([Buffer.from(header), compressed, Buffer.from('\nendstream\nendobj\n%%EOF')]);
+  assert.match(await docs.extractPdfText(pdf), /Compressed page sentence/);
+
+  const fetched = await docs.readRemoteDocument('https://docs.google.com/document/d/abc123/edit', async () => ({
+    ok: true,
+    text: async () => 'The exported Google Doc lesson.\n',
+    headers: { get: () => 'text/plain' }
+  }));
+  assert.match(fetched, /exported Google Doc lesson/);
+  const blocked = await docs.readRemoteDocument('https://docs.google.com/document/d/abc123/edit', async () => ({
+    ok: true,
+    text: async () => '<html>Sign in</html>',
+    headers: { get: () => 'text/html' }
+  }));
+  assert.equal(blocked, '');
+
+  const thin = docs.mergeRemoteText({
+    title: 'Doc',
+    url: 'https://docs.google.com/document/d/abc123/edit',
+    markdown: '# Doc\n\n**Source URL:** https://docs.google.com/document/d/abc123/edit\n\n---\n\n'
+  }, 'The exported Google Doc lesson with enough body text to replace an empty archive.');
+  assert.match(thin.markdown, /Source URL/);
+  assert.match(thin.markdown, /exported Google Doc lesson/);
+  const full = docs.mergeRemoteText({ markdown: 'A'.repeat(500) }, 'B'.repeat(800));
+  assert.equal(full.markdown, 'A'.repeat(500));
+});
+
+test('Saved notes keep article text when the reader already split it into chunks', () => {
+  const context = vm.createContext({
+    console,
+    Node: {TEXT_NODE: 3, ELEMENT_NODE: 1, CDATA_SECTION_NODE: 4}
+  });
+  context.window = context;
+  vm.runInContext(readSource('src/utils/markdown_builder.js'), context);
+  const heading = {};
+  const first = {};
+  const second = {};
+  const markdown = context.MarkdownBuilder.chunksToMarkdown([
+    {type: 'text', headingLevel: 1, text: 'Deploy a Cloud Run service', element: heading},
+    {type: 'text', text: 'In this lab you will deploy a container.', element: first},
+    {type: 'text', text: 'Then verify the active project.', element: first},
+    {type: 'text', text: 'Open Cloud Shell.', element: second},
+    {type: 'code', lang: 'bash', text: 'gcloud run deploy', element: {}}
+  ]);
+  assert.match(markdown, /^# Deploy a Cloud Run service/);
+  assert.match(markdown, /In this lab you will deploy a container\. Then verify the active project\./);
+  assert.match(markdown, /Open Cloud Shell\./);
+  assert.match(markdown, /```bash\ngcloud run deploy/);
+});
+
 test('Redirected Next links without an explicit destination URL still auto-resume once', async () => {
   const data = new Map();
   const location = {href: 'https://example.test/activities/123'};
@@ -266,4 +373,104 @@ test('Redirected Next links without an explicit destination URL still auto-resum
   location.href = 'https://example.test/documents/456';
   assert.equal(await context.window.AutoNavigator.checkAutoResume(), true);
   assert.equal(await context.window.AutoNavigator.checkAutoResume(), false);
+});
+
+test('Speech keeps lesson sentences and leaves course navigation labels out', () => {
+  const context = vm.createContext({
+    console,
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_FRAGMENT_NODE: 11 },
+    document: { documentElement: { lang: 'en' } }
+  });
+  context.window = context;
+  vm.runInContext(readSource('src/content/extractor.js'), context);
+  const speech = context.ContentExtractor;
+  for (const label of ['Next', 'Previous page', 'Download document', '3% complete', 'Activity 2 of 8', 'Back to the lab']) {
+    assert.equal(speech._isNavigationUtterance(label), true, label);
+  }
+  assert.equal(speech._isNavigationUtterance('Create a Cloud Storage bucket and confirm the project.'), false);
+  assert.equal(speech._isNavigationUtterance('Activity 2: Create a Cloud Storage bucket'), false);
+  assert.equal(speech._isNavigationUtterance('Open Cloud Console'), false);
+});
+
+test('Embedded lesson videos keep the video URL and transcript URL with the page note', () => {
+  const context = vm.createContext({ URL, console });
+  vm.runInContext(readSource('src/content/lesson_video.js'), context);
+  const { LessonVideo } = context;
+  const embed = 'https://www.youtube.com/embed/abcdefghijk?rel=0';
+  assert.equal(LessonVideo.videoIdFromUrl(embed), 'abcdefghijk');
+  assert.equal(LessonVideo.canonicalUrl(embed), 'https://www.youtube.com/watch?v=abcdefghijk');
+  assert.equal(LessonVideo.canonicalUrl('https://www.skills.google/focuses/168149'), '');
+  const html = 'page "captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=abcdefghijk","languageCode":"en"}] tail';
+  assert.equal(
+    LessonVideo.transcriptUrlFromWatchHtml(html),
+    'https://www.youtube.com/api/timedtext?v=abcdefghijk'
+  );
+  const section = LessonVideo.toMarkdown([{
+    videoUrl: 'https://www.youtube.com/watch?v=abcdefghijk',
+    transcriptUrl: 'https://www.youtube.com/api/timedtext?v=abcdefghijk'
+  }]);
+  assert.match(section, /## Video/);
+  assert.match(section, /https:\/\/www\.youtube\.com\/watch\?v=abcdefghijk/);
+  assert.match(section, /https:\/\/www\.youtube\.com\/api\/timedtext\?v=abcdefghijk/);
+  assert.equal(LessonVideo.toMarkdown([]), '');
+});
+
+test('Google Skills course pages keep the activity name instead of readme.md', () => {
+  const context = vm.createContext({ URL, console });
+  vm.runInContext(readSource('src/content/course_extract.js'), context);
+  const { CourseExtract } = context;
+  const course = 'https://www.skills.google/course_templates/195';
+  const outline = CourseExtract.outlineFromLinks(course, [
+    { href: '/course_templates/195/documents/528818', text: 'Create and format a Google Doc' },
+    { href: '/course_templates/195/documents/528819', text: 'README' },
+    { href: '/course_templates/200/documents/9', text: 'Another course' },
+    { href: '/focuses/42?parent=catalog', text: 'Start the lab', inCourseList: true },
+    { href: '/focuses/99?parent=catalog', text: 'Related lab' },
+    { href: '/catalog', text: 'Catalog' }
+  ], { pageTitle: 'Google Docs | Google Skills' });
+
+  assert.equal(outline.courseTitle, 'Google Docs');
+  assert.equal(outline.pages[0].title, 'Google Docs');
+  assert.equal(outline.pages[1].title, 'Create and format a Google Doc');
+  assert.equal(outline.pages[2].title, 'documents 528819');
+  assert.equal(outline.pages[3].title, 'Start the lab');
+  assert.equal(outline.pages.length, 4);
+  assert.equal(outline.pages.some(page => page.url.includes('/course_templates/200/')), false);
+  assert.equal(outline.pages.some(page => page.url.includes('/focuses/99')), false);
+  const fromHere = CourseExtract.pagesFromHere(outline.pages, 'https://www.skills.google/course_templates/195/documents/528819');
+  assert.equal(fromHere[0].title, 'documents 528819');
+  assert.equal(fromHere.some(page => page.title === 'Create and format a Google Doc'), false);
+
+  const names = CourseExtract.namesForSave(
+    'https://www.skills.google/course_templates/195/documents/528818',
+    'README',
+    'README | Google Docs | Google Skills',
+    outline
+  );
+  assert.equal(names.bookTitle, 'Google Docs');
+  assert.equal(names.chapterTitle, '02 Create and format a Google Doc');
+  assert.equal(CourseExtract.pageFileTitle(0, 'README', 'https://www.skills.google/course_templates/195/documents/528819'), '01 documents 528819');
+  assert.doesNotMatch(names.chapterTitle, /readme/i);
+
+  const labUrl = 'https://www.skills.google/focuses/168149?parent=catalog';
+  const labTitle = 'Secure Agent Tools with Google Cloud Agent Identity and Auth Manager';
+  const labOutline = CourseExtract.outlineFromLinks(labUrl, [
+    { href: '#overview', text: 'Overview' },
+    { href: '#task-1', text: 'Task 1. Set up the environment' },
+    { href: '/focuses/999', text: 'Another lab' }
+  ], { pageTitle: `${labTitle} | Google Skills`, activityHint: 'Overview', courseHeading: 'GENAI159' });
+  assert.equal(labOutline.pages.length, 1);
+  assert.equal(labOutline.pages[0].title, labTitle);
+  const labNames = CourseExtract.namesForSave(labUrl, 'Overview', `${labTitle} | Google Skills`, labOutline, labTitle);
+  assert.equal(labNames.chapterTitle, labTitle);
+  assert.equal(CourseExtract.isWeakTitle('Overview'), true);
+  assert.equal(CourseExtract.isWeakTitle('GENAI159'), true);
+  assert.equal(CourseExtract.isWeakTitle('Task 1. Set up the environment'), true);
+
+  const long = CourseExtract.outlineFromLinks(course, Array.from({ length: 40 }, (_, index) => ({
+    href: `/course_templates/195/documents/${index + 1}`,
+    text: `Activity ${index + 1}`
+  })));
+  assert.equal(long.pages.length, 30);
+  assert.equal(long.truncated, true);
 });

@@ -71,28 +71,33 @@
 }
 
 .learnflow-block-highlight {
-  background-color: rgba(250, 204, 21, 0.22) !important;
-  outline: 2px solid rgba(245, 158, 11, 0.8) !important;
-  outline-offset: 2px !important;
+  outline: 2px solid rgba(217, 119, 6, 0.9) !important;
+  outline-offset: 3px !important;
   border-radius: 4px;
 }
 
 pre.learnflow-active-reading,
+pre.learnflow-block-highlight,
 table.learnflow-active-reading,
 figure.learnflow-active-reading {
-  outline: 2px solid #f59e0b !important;
+  outline: 2px solid #d97706 !important;
   outline-offset: 3px !important;
 }
 
-/* Native CSS Custom Highlight API for zero-DOM-mutation sentence & word-by-word karaoke */
+/* Keep the page's own text color. A solid fill made code and dark-theme text unreadable. */
 ::highlight(learnflow-sentence) {
-  background-color: rgba(250, 204, 21, 0.45);
-  color: inherit;
+  background-color: rgba(250, 204, 21, 0.2);
+  text-decoration: underline;
+  text-decoration-color: rgba(217, 119, 6, 0.55);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
 }
 
 ::highlight(learnflow-word) {
-  background-color: #f59e0b;
-  color: #0f172a;
+  text-decoration: underline;
+  text-decoration-color: #d97706;
+  text-decoration-thickness: 3px;
+  text-underline-offset: 3px;
 }
 
 /* Root positioning container */
@@ -226,6 +231,19 @@ figure.learnflow-active-reading {
   transform: scale(1.06);
 }
 
+.learnflow-btn.lf-extract-btn {
+  width: auto;
+  border-radius: 999px;
+  padding: 0 8px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.learnflow-btn.lf-extract-btn.active {
+  background: rgba(217, 119, 6, 0.35);
+}
+
 .learnflow-btn-primary {
   background: var(--lf-primary);
   color: white;
@@ -270,6 +288,12 @@ figure.learnflow-active-reading {
 
 .lf-equalizer.active {
   display: flex;
+}
+
+.lf-equalizer.lf-waiting .lf-bar-line {
+  animation: none;
+  height: 4px;
+  opacity: 0.45;
 }
 
 .lf-bar-line {

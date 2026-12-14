@@ -1,6 +1,6 @@
 {
   "name": "learnflow-companion",
-  "version": "1.5.2",
+  "version": "1.6.5",
   "private": true,
   "description": "LearnFlow & Ask Gemini Companion - Hybrid AI Chrome Extension",
   "scripts": {

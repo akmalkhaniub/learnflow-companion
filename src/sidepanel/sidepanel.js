@@ -30,6 +30,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
+  document.getElementById('btn-extract-course')?.addEventListener('click', async () => {
+    const status = document.getElementById('home-status');
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) return;
+    chrome.tabs.sendMessage(tab.id, { action: 'EXTRACT_COURSE' }, (resp) => {
+      if (chrome.runtime.lastError) {
+        if (status) status.textContent = 'Refresh the Google Skills course tab, then choose Extract course again.';
+        return;
+      }
+      if (status) status.textContent = resp?.message || resp?.error || 'Extract started.';
+    });
+  });
+
   // 2. Tab Navigation
   const tabButtons = document.querySelectorAll('.tab-btn');
   const tabContents = document.querySelectorAll('.tab-content');
@@ -544,6 +557,7 @@ function renderHistoryList(items) {
       </div>
       <a href="${escapeHtml(item.url)}" target="_blank" class="item-title">${escapeHtml(item.title)}</a>
       <div class="item-url-preview" title="${escapeHtml(item.url)}">🔗 ${escapeHtml(formatReadableUrl(item.url))}</div>
+      ${item.content ? `<div class="item-url-preview" title="${escapeHtml(item.content.slice(0, 400))}">${escapeHtml(item.content.replace(/\s+/g, ' ').slice(0, 180))}</div>` : ''}
       <div class="item-meta">
         <span>${formatTimeAgo(item.timestamp)}</span>
         <a href="${escapeHtml(item.url)}" target="_blank" class="accent-link" style="font-size: 11px; font-weight: 500;">Open exact link ↗</a>
@@ -564,7 +578,7 @@ function renderHistoryList(items) {
 function filterHistoryItems() {
   const query = (document.getElementById('history-search')?.value || '').toLowerCase();
   const filtered = cachedHistoryItems.filter(item => {
-    return item.title.toLowerCase().includes(query) || item.url.toLowerCase().includes(query);
+    return item.title.toLowerCase().includes(query) || item.url.toLowerCase().includes(query) || (item.content || '').toLowerCase().includes(query);
   });
   renderHistoryList(filtered);
 }

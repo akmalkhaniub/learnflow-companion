@@ -26,6 +26,7 @@
             text: c.text,
             lang: c.lang || '',
             caption: c.caption || '',
+            rawTableText: c.rawTableText || '',
             headingLevel: c.headingLevel || 0,
             frameChunkIndex: idx
           }));
@@ -59,6 +60,8 @@
         try {
           framePlayer._clearHighlight();
         } catch {}
+      } else if (event.data?.type === 'LEARNFLOW_PLAY_VIDEO') {
+        try { LessonVideo.playLocal(document); } catch { /* this frame may have no player yet */ }
       } else if (event.data?.type === 'LEARNFLOW_CLICK_NEXT') {
         try {
           const nextEl = AutoNavigator.findNextTarget();
@@ -173,6 +176,40 @@
 
   let mainContentFrameWindow = null;
 
+  const proseLength = (value) => (value || '').replace(/[`#>*_\[\]|()!-]/g, '').replace(/\s+/g, ' ').trim().length;
+
+  /**
+   * Ask every frame for its article text. Same-origin frames are also readable directly;
+   * cross-origin lesson frames (skills.google) answer through this bridge.
+   */
+  const queryFrameChunks = () => new Promise((resolve) => {
+    const iframes = ContentExtractor._querySelectorAllDeep(document, 'iframe');
+    if (!iframes.length) {
+      resolve([]);
+      return;
+    }
+    const reqId = `lf_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const replies = [];
+    const onMsg = (ev) => {
+      if (ev.data?.type === 'LEARNFLOW_FRAME_CHUNKS' && ev.data.reqId === reqId && Array.isArray(ev.data.chunks)) {
+        replies.push({
+          win: ev.source,
+          textLength: ev.data.textLength || 0,
+          hasNextButton: !!ev.data.hasNextButton,
+          chunks: ev.data.chunks.map(c => ({ ...c, element: null }))
+        });
+      }
+    };
+    window.addEventListener('message', onMsg);
+    iframes.forEach(frame => {
+      try { frame.contentWindow?.postMessage({ type: 'LEARNFLOW_EXTRACT_FRAME', reqId }, '*'); } catch { /* restricted frame */ }
+    });
+    setTimeout(() => {
+      window.removeEventListener('message', onMsg);
+      resolve(replies);
+    }, 550);
+  });
+
   /**
    * Ensure fresh extraction of the main reading area (critical for O'Reilly/skills.google SPAs & multi-frame docs!)
    */
@@ -189,39 +226,25 @@
 
       // On multi-frame pages (like skills.google), top frame often holds only a short heading/shell.
       // Query ALL iframes (including inside Shadow DOM) and pick the main content frame!
-      if (iframes.length > 0 && ((extractedData.chunks?.length || 0) < 8 || topTextLen < 600)) {
-        const frameReplies = await new Promise((resolve) => {
-          const reqId = `lf_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-          const replies = [];
-          const onMsg = (ev) => {
-            if (ev.data?.type === 'LEARNFLOW_FRAME_CHUNKS' && ev.data.reqId === reqId && Array.isArray(ev.data.chunks)) {
-              replies.push({
-                win: ev.source,
-                textLength: ev.data.textLength || 0,
-                hasNextButton: !!ev.data.hasNextButton,
-                chunks: ev.data.chunks.map(c => ({ ...c, element: null }))
-              });
-            }
-          };
-          window.addEventListener('message', onMsg);
-          iframes.forEach(frame => {
-            try {
-              frame.contentWindow?.postMessage({ type: 'LEARNFLOW_EXTRACT_FRAME', reqId }, '*');
-            } catch {}
-          });
-          setTimeout(() => {
-            window.removeEventListener('message', onMsg);
-            resolve(replies);
-          }, 550);
-        });
+      if (iframes.length > 0) {
+        const frameReplies = await queryFrameChunks();
 
         if (frameReplies.length > 0) {
           // Pick the frame with the richest content (preferring frames that also have a Next button)
           frameReplies.sort((a, b) => (b.textLength + (b.hasNextButton ? 500 : 0)) - (a.textLength + (a.hasNextButton ? 500 : 0)));
           const best = frameReplies[0];
-          if (best && best.chunks.length > 0 && best.textLength > topTextLen) {
-            mainContentFrameWindow = best.win;
-            extractedData.chunks = [...(extractedData.chunks || []), ...best.chunks];
+          if (best && best.chunks.length > 0 && best.textLength > topTextLen + 120) {
+            const seen = new Set((extractedData.chunks || []).map(chunk => (chunk.text || '').replace(/\s+/g, ' ').trim()));
+            const extra = best.chunks.filter(chunk => {
+              const key = (chunk.text || '').replace(/\s+/g, ' ').trim();
+              if (!key || seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            });
+            if (extra.length) {
+              mainContentFrameWindow = best.win;
+              extractedData.chunks = [...(extractedData.chunks || []), ...extra];
+            }
           }
         }
       }
@@ -247,6 +270,7 @@
       await video.play();
       return;
     }
+    try { LessonVideo.play(document); } catch { /* the page can still be read when no video is embedded */ }
     if (!resumeArticle && audioPlayer.isPaused && lastExtractedUrl === getCanonicalUrl()) {
       audioPlayer.play();
       return;
@@ -284,16 +308,16 @@
   };
 
   // Archival function: clean Markdown + separate image files (ZERO inline base64 gibberish!)
-  const handleArchive = async ({ automatic = false } = {}) => {
+  const handleArchive = async ({ automatic = false, naming = null, quiet = false } = {}) => {
     learningUrl = window.location.href;
     reportCurrentVisit();
     try {
       if (YouTubeHandler.isYouTubeHost() && !YouTubeHandler.isYouTube()) {
-        if (playerUI) playerUI.showToast('Open a YouTube video first to save its transcript!');
-        return;
+        if (playerUI && !quiet) playerUI.showToast('Open a YouTube video first to save its transcript!');
+        return { success: false, error: 'Open a YouTube video first.' };
       }
 
-      if (playerUI) {
+      if (playerUI && !quiet) {
         playerUI.showToast(
           YouTubeHandler.isYouTube()
             ? 'Fetching YouTube transcript & video screenshot...'
@@ -317,6 +341,12 @@
         };
       } else {
         const data = ContentExtractor.extract();
+        if (naming) {
+          if (naming.bookTitle) data.bookTitle = naming.bookTitle;
+          if (naming.chapterTitle) data.chapterTitle = naming.chapterTitle;
+          if (naming.category) data.category = naming.category;
+          data.title = data.chapterTitle || data.title;
+        }
 
         const chapterSlug = (data.chapterTitle || 'ch')
           .toLowerCase()
@@ -324,16 +354,51 @@
           .replace(/^_+|_+$/g, '')
           .substring(0, 20) || 'page';
 
-        const { markdown: mdContent, images } = await MarkdownBuilder.elementToMarkdownWithAssets(data.contentEl, {
+        const roots = [data.contentEl || document.body];
+        for (const frame of ContentExtractor._querySelectorAllDeep(document, 'iframe')) {
+          try {
+            if (frame.contentDocument?.body) roots.push(frame.contentDocument.body);
+          } catch { /* cross-origin frame */ }
+        }
+        let contentRoot = roots[0];
+        let bestLen = ContentExtractor.readableTextLength(contentRoot);
+        for (const root of roots.slice(1)) {
+          const len = ContentExtractor.readableTextLength(root);
+          if (len > bestLen) {
+            contentRoot = root;
+            bestLen = len;
+          }
+        }
+
+        let { markdown: mdContent, images } = await MarkdownBuilder.elementToMarkdownWithAssets(contentRoot, {
           extractImages: true,
           imagePrefix: `${chapterSlug}_fig_`,
           imageDeadline: automatic ? Date.now() + 4000 : null
         });
 
+        // The reader already pulled shadow-DOM and framed lesson text into chunks.
+        // If the DOM copy is missing that prose, write the chunks instead of an empty note.
+        let chunks = data.chunks || [];
+        const domProse = proseLength(mdContent);
+        if (domProse < 600 && ContentExtractor._querySelectorAllDeep(document, 'iframe').length) {
+          const frameReplies = await queryFrameChunks();
+          frameReplies.sort((a, b) => (b.textLength + (b.hasNextButton ? 500 : 0)) - (a.textLength + (a.hasNextButton ? 500 : 0)));
+          if (frameReplies[0]?.chunks?.length && frameReplies[0].textLength > domProse) {
+            chunks = chunks.concat(frameReplies[0].chunks);
+          }
+        }
+        const chunkMarkdown = MarkdownBuilder.chunksToMarkdown(chunks);
+        // Only replace a note that is actually missing the article. A slightly longer
+        // spoken chunk list must not discard a formatted note and its figures.
+        if (domProse < 400 && proseLength(chunkMarkdown) > domProse + 80) {
+          mdContent = chunkMarkdown;
+          images = [];
+        }
+
         // Append Anki flashcards if Gemini AI is configured
         let flashcardSection = '';
         try {
-          const rawSample = (data.contentEl.innerText || data.contentEl.textContent || '').trim().substring(0, 10000);
+          const rawSample = mdContent.replace(/[#>*_`\[\]]/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 10000);
           const ankiCards = automatic ? '' : await AIRouter.generateAnkiCards(rawSample);
           if (ankiCards && ankiCards.includes('Q:')) {
             flashcardSection = `\n\n## 📇 Active Recall & Flashcards\n\n${ankiCards}\n`;
@@ -342,11 +407,19 @@
           console.log('[LearnFlow] Anki generation skipped:', e);
         }
 
+        let videoSection = '';
+        try {
+          const videos = await LessonVideo.describe(document);
+          videoSection = LessonVideo.toMarkdown(videos);
+        } catch { /* the page note is still saved when the video URL cannot be read */ }
+
         const fullMarkdown = `# ${data.chapterTitle}\n\n` +
           `**Book / Source:** ${data.bookTitle}\n` +
           `**Source URL:** [${window.location.href}](${window.location.href})\n` +
           `**Archived At:** ${new Date().toLocaleString()}\n\n---\n\n` +
-          mdContent + flashcardSection;
+          mdContent +
+          (videoSection ? `\n\n${videoSection}` : '') +
+          flashcardSection;
 
         archivePayload = {
           title: data.title,
@@ -355,37 +428,346 @@
           chapterTitle: data.chapterTitle,
           url: window.location.href,
           markdown: fullMarkdown,
-          images
+          images,
+          videoCount: videoSection ? 1 : 0
         };
       }
 
-      chrome.runtime.sendMessage({
-        action: 'ARCHIVE_PAGE',
-        payload: archivePayload
-      }, (response) => {
-        if (response && response.success) {
-          if (response.gdrive?.error && !response.gdrive?.skipped) {
-            playerUI.showToast('Saved locally. Drive sync failed: ' + response.gdrive.error, 6500);
-            return;
+      return await new Promise((resolve) => {
+        chrome.runtime.sendMessage({
+          action: 'ARCHIVE_PAGE',
+          payload: archivePayload
+        }, (response) => {
+          const result = chrome.runtime.lastError
+            ? { success: false, error: chrome.runtime.lastError.message }
+            : (response || { success: false, error: 'Check downloads permissions' });
+          if (!quiet && playerUI) {
+            if (result.success) {
+              if (result.gdrive?.error && !result.gdrive?.skipped) {
+                playerUI.showToast('Saved locally. Drive sync failed: ' + result.gdrive.error, 6500);
+              } else if (YouTubeHandler.isYouTube()) {
+                const cueMsg = archivePayload.transcriptCount > 0
+                  ? `${archivePayload.transcriptCount} transcript cues`
+                  : 'no captions found';
+                const savedPath = result.local?.filename || 'Downloads/LearnFlow_Vault/YouTube/';
+                playerUI.showToast(`✓ Saved (${cueMsg}) -> ${savedPath}`, 4500);
+              } else {
+                const imgCount = archivePayload.images?.length || 0;
+                const imgNote = imgCount > 0 ? ` + ${imgCount} figure${imgCount > 1 ? 's' : ''}` : '';
+                const videoNote = archivePayload.videoCount ? ' + video' : '';
+                playerUI.showToast(`✓ Saved ${archivePayload.chapterTitle || 'Markdown'}${imgNote}${videoNote}`, 3800);
+              }
+            } else {
+              playerUI.showToast('Save error: ' + (result.error || 'Check downloads permissions'), 4000);
+            }
           }
-          if (YouTubeHandler.isYouTube()) {
-            const cueMsg = archivePayload.transcriptCount > 0
-              ? `${archivePayload.transcriptCount} transcript cues`
-              : 'no captions found';
-            const savedPath = response.local?.filename || 'Downloads/LearnFlow_Vault/YouTube/';
-            if (playerUI) playerUI.showToast(`✓ Saved (${cueMsg}) -> ${savedPath}`, 4500);
-          } else {
-            const imgCount = archivePayload.images?.length || 0;
-            const imgNote = imgCount > 0 ? ` + ${imgCount} figure${imgCount > 1 ? 's' : ''}` : '';
-            if (playerUI) playerUI.showToast(`✓ Saved Markdown${imgNote} in Downloads/LearnFlow_Vault/`, 3800);
-          }
-        } else {
-          if (playerUI) playerUI.showToast('Save error: ' + (response?.error || 'Check downloads permissions'), 4000);
-        }
+          resolve(result);
+        });
       });
     } catch (err) {
       console.error('[LearnFlow] Archive error:', err);
-      if (playerUI) playerUI.showToast('Archive error: ' + err.message, 4000);
+      if (playerUI && !quiet) playerUI.showToast('Archive error: ' + err.message, 4000);
+      return { success: false, error: err.message };
+    }
+  };
+
+  const EXTRACT_KEY = CourseExtract.STORAGE_KEY;
+  let extractBusy = false;
+
+  const noteExtract = (message) => {
+    if (playerUI?.root) playerUI.showToast(message, 5500);
+    return message;
+  };
+
+  const setExtractUi = (active) => {
+    playerUI?.root?.querySelectorAll('#lf-btn-extract, #lf-btn-pop-extract').forEach((btn) => {
+      btn.classList.toggle('active', active);
+      if (btn.id === 'lf-btn-extract') btn.textContent = active ? 'Stop' : 'Extract';
+      if (btn.id === 'lf-btn-pop-extract') btn.textContent = active ? 'Stop extract' : 'Extract course';
+    });
+  };
+
+  const readExtractJob = async () => (await chrome.storage.local.get(EXTRACT_KEY))[EXTRACT_KEY] || null;
+  const writeExtractJob = async (job) => chrome.storage.local.set({ [EXTRACT_KEY]: job });
+  const clearExtractJob = async () => {
+    await chrome.storage.local.remove(EXTRACT_KEY);
+    setExtractUi(false);
+  };
+
+  const skillsOutline = () => {
+    let outline = CourseExtract.collectFromDocument(document, location.href);
+    for (const frame of ContentExtractor._querySelectorAllDeep(document, 'iframe')) {
+      try {
+        if (!frame.contentDocument) continue;
+        outline = CourseExtract.mergeOutlines(outline, CourseExtract.collectFromDocument(frame.contentDocument, location.href));
+      } catch { /* cross-origin frame */ }
+    }
+    return outline;
+  };
+
+  const waitForCourseText = async () => {
+    const started = Date.now();
+    let latest = null;
+    while (Date.now() - started < 12000) {
+      latest = ContentExtractor.extract();
+      if (ContentExtractor.readableTextLength(latest.contentEl || document.body) > 180) return latest;
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+    return latest || ContentExtractor.extract();
+  };
+
+  const finishExtract = async (message) => {
+    await clearExtractJob();
+    noteExtract(message);
+    return { success: true, message, done: true };
+  };
+
+  const saveExtractPage = (job, index, title) => {
+    const live = ContentExtractor.extract();
+    const liveName = (live?.chapterTitle || '').trim();
+    const liveBare = liveName.replace(/^\d{2}\s+/, '');
+    const chapterTitle = liveName && !CourseExtract.isWeakTitle(liveBare)
+      ? liveName
+      : CourseExtract.pageFileTitle(index, title, location.href);
+    const bookTitle = job.courseTitle && !CourseExtract.isGeneric(job.courseTitle)
+      ? job.courseTitle
+      : (live?.bookTitle || job.courseTitle || 'Google Skills');
+    return handleArchive({
+      automatic: true,
+      quiet: true,
+      naming: {
+        category: 'GoogleSkills',
+        bookTitle,
+        chapterTitle
+      }
+    });
+  };
+
+  const nextCourseHref = (job) => {
+    const nextEl = AutoNavigator.findNextTarget();
+    if (!nextEl) return null;
+    const raw = nextEl.getAttribute?.('href') || '';
+    if (!raw) return { click: nextEl };
+    try {
+      const url = new URL(raw, location.href);
+      if (url.origin !== location.origin || CourseExtract.sameActivity(url.href, location.href)) return null;
+      if ((job.seen || []).some(seen => CourseExtract.sameActivity(seen, url.href))) return null;
+      return { url: url.href };
+    } catch { return null; }
+  };
+
+  const revealLessonSteps = async (root, onStep) => {
+    let opened = 0;
+    for (let n = 0; n < LessonWidgets.MAX_STEPS; n++) {
+      const step = LessonWidgets.nextStep(root);
+      if (!step) break;
+      LessonWidgets.markOpened(step);
+      opened += 1;
+      if (onStep) onStep(opened, LessonWidgets.label(step.trigger));
+      await LessonWidgets.openStep(step);
+    }
+    return opened;
+  };
+
+  const extractOpenPage = async () => {
+    if (!playerUI.isVisible()) playerUI.init();
+    try { LessonVideo.play(document); } catch { /* extract still saves the page when play is blocked */ }
+    await clearExtractJob();
+    try { audioPlayer.stop(); } catch { /* reader may not be playing */ }
+    const root = ContentExtractor.extract()?.contentEl || document.body;
+    playerUI.showToast('Opening cards and dropdowns on this page…');
+    const opened = await revealLessonSteps(root, (count) => {
+      playerUI.showToast(`Opening step ${count} on this page…`);
+    });
+    await ensureFreshExtraction(true);
+    if (!audioPlayer.chunks.length) {
+      const message = 'No readable text on this page.';
+      playerUI.showToast(message);
+      return { success: false, error: message };
+    }
+    audioPlayer.currentIndex = 0;
+    audioPlayer.completed = false;
+    const saved = await handleArchive({ automatic: true, quiet: true });
+    audioPlayer.play();
+    const videoNote = LessonVideo.find(document).length ? ' Video is playing, and its address is in the saved note.' : '';
+    const message = saved?.success
+      ? `Reading this page${opened ? ` after opening ${opened} cards or dropdowns` : ''}.${videoNote}`
+      : 'Reading this page.';
+    playerUI.showToast(message, 5000);
+    return { success: true, message };
+  };
+
+  const startCourseExtract = async () => {
+    if (!playerUI.isVisible()) playerUI.init();
+    const existing = await readExtractJob();
+    if (existing?.active) {
+      await clearExtractJob();
+      const message = 'Course extract stopped.';
+      noteExtract(message);
+      return { success: true, message, canceled: true };
+    }
+    if (ContentExtractor.getSiteType() !== 'google_skills') {
+      const message = 'Open a Google Skills course, then choose Extract.';
+      noteExtract(message);
+      return { success: false, error: message };
+    }
+    try { audioPlayer.stop(); } catch { /* reader may not be playing */ }
+    const outline = skillsOutline();
+    const startedAt = Date.now();
+    const onThisPage = (outline.pages || []).some(page => CourseExtract.sameActivity(page.url, location.href));
+    const pages = onThisPage ? CourseExtract.pagesFromHere(outline.pages, location.href) : [];
+    if (pages.length >= 2) {
+      await writeExtractJob({
+        active: true,
+        mode: 'outline',
+        courseTitle: outline.courseTitle,
+        pages,
+        index: 0,
+        savedPath: '',
+        navigating: '',
+        truncated: !!outline.truncated,
+        startedAt
+      });
+      setExtractUi(true);
+      const message = outline.truncated
+        ? `Extracting the first ${pages.length} pages of ${outline.courseTitle}, starting from this page.`
+        : `Extracting ${pages.length} pages of ${outline.courseTitle}, starting from this page.`;
+      noteExtract(message);
+      runCourseExtract();
+      return { success: true, message };
+    }
+    await writeExtractJob({
+      active: true,
+      mode: 'next',
+      courseTitle: outline.courseTitle,
+      seen: [],
+      savedPath: '',
+      leaving: false,
+      stall: 0,
+      startedAt,
+      maxPages: 20
+    });
+    setExtractUi(true);
+    const message = `No course list on this page. Extract will follow Next through ${outline.courseTitle}.`;
+    noteExtract(message);
+    runCourseExtract();
+    return { success: true, message };
+  };
+
+  const runCourseExtract = async () => {
+    if (extractBusy || window !== window.top) return;
+    const job = await readExtractJob();
+    if (!job?.active || ContentExtractor.getSiteType() !== 'google_skills') return;
+    if (Date.now() - (job.startedAt || 0) > 30 * 60 * 1000) {
+      await finishExtract('Course extract timed out.');
+      return;
+    }
+    extractBusy = true;
+    try {
+      if (!playerUI.isVisible()) playerUI.init();
+      setExtractUi(true);
+      const here = CourseExtract.canonical(location.href);
+      if (job.mode === 'outline') {
+        const page = job.pages[job.index];
+        if (!page) {
+          const extra = job.truncated ? ' Pages after the first 30 were left on the site.' : '';
+          await finishExtract(`Saved ${job.pages.length} pages of ${job.courseTitle} under GoogleSkills/${job.courseTitle}.${extra}`);
+          return;
+        }
+        const onWanted = CourseExtract.sameActivity(page.url, location.href);
+        const redirected = !onWanted && !!job.navigating && CourseExtract.activityPath(location.pathname) && job.savedPath !== here;
+        if (!onWanted && !redirected) {
+          job.navTries = (job.navigating === page.url ? (job.navTries || 0) + 1 : 1);
+          job.navigating = page.url;
+          await writeExtractJob(job);
+          if (job.navTries > 3) {
+            await finishExtract('Extract stopped. The next course page did not open.');
+            return;
+          }
+          location.assign(page.url);
+          return;
+        }
+        if (job.savedPath === here) {
+          job.index += 1;
+          const pending = job.pages[job.index];
+          job.navigating = pending?.url || '';
+          await writeExtractJob(job);
+          if (!pending) {
+            await finishExtract(`Saved ${job.pages.length} pages of ${job.courseTitle} under GoogleSkills/${job.courseTitle}.`);
+            return;
+          }
+          location.assign(pending.url);
+          return;
+        }
+        await waitForCourseText();
+        const result = await saveExtractPage(job, job.index, page.title);
+        if (!result?.success) {
+          await clearExtractJob();
+          noteExtract('Extract stopped: ' + (result?.error || 'the page did not save'));
+          return;
+        }
+        noteExtract(`Saved ${job.index + 1} of ${job.pages.length}: ${page.title}`);
+        job.savedPath = here;
+        job.navTries = 0;
+        job.pages[job.index].url = location.href;
+        job.index += 1;
+        const next = job.pages[job.index];
+        job.navigating = next?.url || '';
+        await writeExtractJob(job);
+        if (!next) {
+          const extra = job.truncated ? ' Pages after the first 30 were left on the site.' : '';
+          await finishExtract(`Saved ${job.pages.length} pages of ${job.courseTitle} under GoogleSkills/${job.courseTitle}.${extra}`);
+          return;
+        }
+        location.assign(next.url);
+        return;
+      }
+
+      if (job.savedPath !== here) {
+        if ((job.seen || []).some(seen => CourseExtract.sameActivity(seen, location.href))) {
+          await finishExtract(`Saved ${job.seen.length} pages of ${job.courseTitle}.`);
+          return;
+        }
+        const latest = await waitForCourseText();
+        const parsed = CourseExtract.parsePageTitle(document.title);
+        const result = await saveExtractPage(job, (job.seen || []).length, parsed.activityTitle || latest?.chapterTitle || document.title);
+        if (!result?.success) {
+          await clearExtractJob();
+          noteExtract('Extract stopped: ' + (result?.error || 'the page did not save'));
+          return;
+        }
+        job.seen = [...(job.seen || []), location.href];
+        job.savedPath = here;
+        job.leaving = false;
+        job.stall = 0;
+        await writeExtractJob(job);
+        noteExtract(`Saved page ${job.seen.length} of ${job.courseTitle}.`);
+      }
+      if ((job.seen || []).length >= (job.maxPages || 20)) {
+        await finishExtract(`Saved ${job.seen.length} pages of ${job.courseTitle}.`);
+        return;
+      }
+      if (job.leaving && job.savedPath === here) {
+        job.stall = (job.stall || 0) + 1;
+        job.leaving = false;
+        await writeExtractJob(job);
+        if (job.stall >= 2) await finishExtract(`Saved ${job.seen.length} pages of ${job.courseTitle}.`);
+        return;
+      }
+      const next = nextCourseHref(job);
+      if (!next) {
+        await finishExtract(`Saved ${(job.seen || []).length} pages of ${job.courseTitle}.`);
+        return;
+      }
+      job.leaving = true;
+      await writeExtractJob(job);
+      if (next.url) location.assign(next.url);
+      else { try { next.click.click(); } catch { await finishExtract(`Saved ${job.seen.length} pages of ${job.courseTitle}.`); } }
+    } catch (error) {
+      await clearExtractJob();
+      noteExtract('Extract stopped: ' + error.message);
+    } finally {
+      extractBusy = false;
     }
   };
 
@@ -450,7 +832,8 @@
           title: `${meta.title} — ${meta.channel}`,
           url: meta.url,
           siteType: 'youtube',
-          timestamp: Date.now()
+          timestamp: Date.now(),
+          content: pageContentExcerpt()
         }
       });
     } else {
@@ -460,9 +843,21 @@
           title: document.title,
           url: window.location.href,
           siteType: ContentExtractor.getSiteType(),
-          timestamp: Date.now()
+          timestamp: Date.now(),
+          content: pageContentExcerpt()
         }
       });
+    }
+  };
+
+  const pageContentExcerpt = () => {
+    try {
+      const data = ContentExtractor.extract();
+      const fromChunks = (data.chunks || []).map(chunk => chunk.text || chunk.caption || '').filter(Boolean).join('\n').trim();
+      if (fromChunks.length > 40) return fromChunks.slice(0, 12000);
+      return (data.contentEl?.innerText || '').trim().slice(0, 12000);
+    } catch {
+      return '';
     }
   };
 
@@ -558,6 +953,7 @@
     onChooseNext: chooseNext,
     onExplainFigure: explainVisibleFigure,
     onArchiveRequest: handleArchive,
+    onExtractCourse: () => extractOpenPage().catch(error => playerUI.showToast(error.message)),
     onGeminiBriefRequest: handleGeminiBrief,
     onAddToQueueRequest: handleAddToQueue,
     onPlayRequest: () => handlePlay().catch(error => playerUI.showToast(error.message)),
@@ -643,8 +1039,29 @@
   });
 
   if (!YouTubeHandler.isYouTubeHost()) {
+    audioPlayer.onNeedMore = async () => {
+      const root = extractedData?.contentEl || document.body;
+      for (let n = 0; n < 4; n++) {
+        const step = LessonWidgets.nextStep(root);
+        if (!step) return false;
+        LessonWidgets.markOpened(step);
+        playerUI.showToast(`Opening ${LessonWidgets.label(step.trigger).slice(0, 60) || 'the next card'}…`);
+        await LessonWidgets.openStep(step);
+        const fresh = ContentExtractor._extractChunks(root);
+        const have = new Set(audioPlayer.chunks.map(chunk => (chunk.text || '').trim()));
+        const extra = fresh.filter(chunk => chunk.text && !have.has(chunk.text.trim()));
+        if (extra.length) {
+          audioPlayer.chunks.push(...extra);
+          return true;
+        }
+      }
+      return false;
+    };
+
     audioPlayer.onComplete = async () => {
       if (playbackMode !== 'article') return;
+      const extractJob = await chrome.storage.local.get(CourseExtract.STORAGE_KEY);
+      if (extractJob[CourseExtract.STORAGE_KEY]?.active) return;
       console.log('[LearnFlow] Audio reached end of section.');
       await clearPlayProgress();
       playerUI.showToast('Reading complete. Saving notes before next page…');
@@ -720,6 +1137,7 @@
       setTimeout(reportCurrentVisit, 1500);
 
       const shouldResume = await AutoNavigator.checkAutoResume();
+      runCourseExtract();
       setTimeout(async () => {
         if (shouldResume && !YouTubeHandler.isYouTubeHost()) {
           resumeNextPage(previousText).catch(error => playerUI.showToast(error.message));
@@ -732,6 +1150,7 @@
 
   // Log initial visit (wait 1.2s so YouTube/SPA real title has mounted)
   setTimeout(reportCurrentVisit, 1200);
+  setTimeout(() => runCourseExtract(), 900);
 
   // Listen for child iframe ready events (handles iframe-only navigation on skills.google)
   window.addEventListener('message', async (ev) => {
@@ -809,6 +1228,11 @@
       } else {
         openPlayer().then(() => sendResponse({ visible: true }));
       }
+      return true;
+    } else if (message.action === 'EXTRACT_COURSE') {
+      startCourseExtract()
+        .then(result => sendResponse(result))
+        .catch(error => sendResponse({ success: false, error: error.message }));
       return true;
     } else if (message.action === 'TOGGLE_PLAY') {
       (async () => {

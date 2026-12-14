@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LearnFlow - Hands-Free Reader & Ask Gemini Companion",
-  "version": "1.5.2",
+  "version": "1.6.5",
   "description": "Continuous hands-free audiobook reader, Code Whisperer, Multi-Tab Playlist Queue, Sleep Timer, Anki cards, and Ask Gemini companion for O'Reilly, Google Skills, and YouTube.",
   "icons": {
     "16": "icons/icon16.png",
@@ -67,13 +67,16 @@
       "matches": ["<all_urls>"],
       "all_frames": true,
       "js": [
+        "src/content/course_extract.js",
         "src/utils/markdown_builder.js",
         "src/utils/gemini_ai.js",
         "src/utils/ai_router.js",
         "src/content/extractor.js",
+        "src/content/lesson_widgets.js",
         "src/content/auto_navigator.js",
         "src/content/audio_player.js",
         "src/content/youtube_handler.js",
+        "src/content/lesson_video.js",
         "src/content/player_ui.js",
         "src/content/content_main.js"
       ],

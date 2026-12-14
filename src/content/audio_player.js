@@ -50,11 +50,44 @@ class AudioPlayer {
   }
 
   _cancelSpeech() {
+    this._clearStallWatch();
     try { this.synth.cancel(); } catch {}
     if (this._activeUttId) {
       this._activeUttId = null;
       this._ttsHandler = null;
       try { chrome.runtime?.sendMessage?.({ action: 'TTS_STOP' }).catch?.(() => {}); } catch {}
+    }
+  }
+
+  _later(fn, ms) {
+    if (typeof globalThis.setTimeout !== 'function') return 0;
+    return globalThis.setTimeout(fn, ms);
+  }
+
+  _clearStallWatch() {
+    if (this._stallTimer && typeof globalThis.clearTimeout === 'function') globalThis.clearTimeout(this._stallTimer);
+    this._stallTimer = null;
+  }
+
+  _signal(kind, msg) {
+    if (this.onSpeechActivity) this.onSpeechActivity(kind, msg);
+  }
+
+  _noteSpeechActivity() {
+    this._speechPulse = Date.now();
+    this._heardSpeech = true;
+  }
+
+  async _awaitWithTimeout(promise, ms, fallback) {
+    if (typeof globalThis.setTimeout !== 'function') return promise;
+    let timeoutId;
+    const timeout = new Promise(resolve => {
+      timeoutId = globalThis.setTimeout(() => resolve(fallback), ms);
+    });
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      globalThis.clearTimeout?.(timeoutId);
     }
   }
 
@@ -289,6 +322,18 @@ class AudioPlayer {
     }, 1000);
   }
 
+  _finishQueue() {
+    this.playbackGeneration++;
+    this._stopKeepAlive();
+    this.isPlaying = false;
+    this.isPaused = false;
+    this.currentIndex = Math.max(0, this.chunks.length - 1);
+    this.completed = true;
+    this._notifyState();
+    this._notifyProgress();
+    if (this.onComplete) this.onComplete();
+  }
+
   async _speakChunk(index) {
     const generation = ++this.playbackGeneration;
     this.completed = false;
@@ -296,17 +341,23 @@ class AudioPlayer {
     if (!isCurrent()) return;
 
     if (index >= this.chunks.length) {
-      this.playbackGeneration++;
-      this._stopKeepAlive();
-      this.isPlaying = false;
-      this.isPaused = false;
-      this.currentIndex = Math.max(0, this.chunks.length - 1);
-      this.completed = true;
-      this._notifyState();
-      this._notifyProgress();
-      if (this.onComplete) {
-        this.onComplete();
+      if (this.onNeedMore && !this._extending) {
+        this._extending = true;
+        Promise.resolve(this.onNeedMore()).then(added => {
+          this._extending = false;
+          if (!isCurrent()) return;
+          if (added && this.chunks.length > index) {
+            this._speakChunk(index);
+            return;
+          }
+          this._finishQueue();
+        }).catch(() => {
+          this._extending = false;
+          if (isCurrent()) this._finishQueue();
+        });
+        return;
       }
+      this._finishQueue();
       return;
     }
 
@@ -325,10 +376,10 @@ class AudioPlayer {
       }
 
       if (!chunk.spokenText) {
-        if (this.onStatusMessage) this.onStatusMessage('Summarizing code...');
+        this._signal('waiting', 'Summarizing this code block…');
         let summary = null;
         if (typeof AIRouter !== 'undefined') {
-          summary = await AIRouter.summarizeCodeBlock(chunk.text, chunk.lang);
+          summary = await this._awaitWithTimeout(AIRouter.summarizeCodeBlock(chunk.text, chunk.lang), 12000, null);
         }
         if (!isCurrent()) return; // Ignore stale AI results after seeking or stopping
         chunk.spokenText = summary || `Code snippet${chunk.lang ? ' in ' + chunk.lang : ''} shown on screen.`;
@@ -344,7 +395,8 @@ class AudioPlayer {
         return;
       }
 
-      const description = await this._describeFigure(chunk);
+      this._signal('waiting', 'Preparing the figure explanation…');
+      const description = await this._awaitWithTimeout(this._describeFigure(chunk), 15000, null);
       if (!isCurrent()) return;
       if (description && this.onStatusMessage) this.onStatusMessage('Figure explanation ready: image and nearby context analyzed.');
       if (!description && this.onStatusMessage) this.onStatusMessage(chunk.figureError || 'Figure explanation unavailable. Reading caption only.');
@@ -358,8 +410,8 @@ class AudioPlayer {
         if (typeof AIRouter !== 'undefined' && chunk.rawTableText) {
           const status = await AIRouter.isAvailable();
           if (status.available) {
-            if (this.onStatusMessage) this.onStatusMessage('Summarizing table...');
-            tableSummary = await AIRouter.summarizeTable(chunk.rawTableText);
+            this._signal('waiting', 'Summarizing this table…');
+            tableSummary = await this._awaitWithTimeout(AIRouter.summarizeTable(chunk.rawTableText), 12000, null);
           }
         }
         if (!isCurrent()) return;
@@ -369,10 +421,20 @@ class AudioPlayer {
     }
 
     if (!isCurrent()) return;
+    if (!String(textToSpeak || '').trim()) {
+      this._signal('waiting', 'Skipping an empty passage.');
+      this.currentIndex++;
+      this._speakChunk(this.currentIndex);
+      return;
+    }
 
     // Pre-fetch Gemini summaries for the next 2 upcoming code/figure/table chunks in background
     this._prefetchUpcoming(index);
+    this._stallRetried = false;
+    this._utter(textToSpeak, chunk, isCurrent);
+  }
 
+  _utter(textToSpeak, chunk, isCurrent) {
     this.currentUtterance = new SpeechSynthesisUtterance(textToSpeak);
     if (this.selectedVoice) {
       this.currentUtterance.voice = this.selectedVoice;
@@ -383,6 +445,7 @@ class AudioPlayer {
     this.currentUtterance.onboundary = (event) => {
       if (!isCurrent() || chunk.type !== 'text') return;
       if (event.name === 'word') {
+        this._noteSpeechActivity();
         if (chunk.element) {
           this._highlightWord(chunk.element, textToSpeak, event.charIndex, event.charLength, chunk);
         } else if (this.onRemoteWord) {
@@ -395,11 +458,14 @@ class AudioPlayer {
     let startWatchdog = null;
     this.currentUtterance.onstart = () => {
       started = true;
+      this._noteSpeechActivity();
+      this._signal('speaking', 'Speaking');
       if (startWatchdog) { clearTimeout(startWatchdog); startWatchdog = null; }
     };
 
     this.currentUtterance.onend = () => {
       started = true;
+      this._clearStallWatch();
       if (startWatchdog) { clearTimeout(startWatchdog); startWatchdog = null; }
       if (!isCurrent()) return;
       this.currentIndex++;
@@ -418,12 +484,14 @@ class AudioPlayer {
         return;
       }
       console.warn('[LearnFlow TTS] paused at current sentence:', e.error);
+      this._clearStallWatch();
       this.pause();
       if (this.onStatusMessage) this.onStatusMessage('Speech paused. Press Play to retry this sentence, or choose another voice.');
     };
 
     if (this._useChromeTts && typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
       this._speakViaChromeTts(textToSpeak, chunk, isCurrent);
+      this._armStallWatch(textToSpeak, chunk, isCurrent);
       return;
     }
 
@@ -433,7 +501,7 @@ class AudioPlayer {
 
     // Watchdog: if Chrome silently drops speechSynthesis without a user gesture, fall back to chrome.tts
     if (this.synth === window.speechSynthesis && typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-      startWatchdog = setTimeout(() => {
+      startWatchdog = this._later(() => {
         if (!started && isCurrent() && !this.synth.speaking) {
           try { this.synth.cancel(); } catch {}
           this._useChromeTts = true;
@@ -441,6 +509,41 @@ class AudioPlayer {
         }
       }, 650);
     }
+    this._armStallWatch(textToSpeak, chunk, isCurrent);
+  }
+
+  _armStallWatch(textToSpeak, chunk, isCurrent) {
+    this._clearStallWatch();
+    this._speechPulse = Date.now();
+    this._heardSpeech = false;
+    const tick = () => {
+      if (!isCurrent()) return;
+      const idle = Date.now() - (this._speechPulse || 0);
+      const limit = this._heardSpeech ? 8000 : 2500;
+      if (idle < limit) {
+        this._stallTimer = this._later(tick, 1000);
+        return;
+      }
+      this._retryUtterance(textToSpeak, chunk, isCurrent);
+    };
+    this._stallTimer = this._later(tick, 1000);
+  }
+
+  _retryUtterance(textToSpeak, chunk, isCurrent) {
+    if (!isCurrent()) return;
+    this._clearStallWatch();
+    if (!this._stallRetried) {
+      this._stallRetried = true;
+      this._useChromeTts = !this._useChromeTts;
+      this._signal('waiting', 'No sound. Retrying this sentence…');
+      this._cancelSpeech();
+      this._later(() => { if (isCurrent()) this._utter(textToSpeak, chunk, isCurrent); }, 50);
+      return;
+    }
+    this._signal('waiting', 'Still no sound. Skipping to the next sentence.');
+    this._cancelSpeech();
+    this.currentIndex++;
+    this._speakChunk(this.currentIndex);
   }
 
   _speakViaChromeTts(textToSpeak, chunk, isCurrent) {
@@ -448,6 +551,10 @@ class AudioPlayer {
     this._activeUttId = uttId;
     this._ttsHandler = (ev) => {
       if (!isCurrent() || ev.uttId !== uttId) return;
+      if (ev.type === 'start' || ev.type === 'word' || ev.type === 'sentence') {
+        this._noteSpeechActivity();
+        if (ev.type === 'start') this._signal('speaking', 'Speaking');
+      }
       if (ev.type === 'word' && chunk.type === 'text') {
         if (chunk.element) {
           this._highlightWord(chunk.element, textToSpeak, ev.charIndex, ev.length || 0, chunk);
@@ -455,6 +562,7 @@ class AudioPlayer {
           this.onRemoteWord(chunk, textToSpeak, ev.charIndex, ev.length || 0);
         }
       } else if (ev.type === 'end') {
+        this._clearStallWatch();
         this._activeUttId = null;
         this._ttsHandler = null;
         this.currentIndex++;
@@ -678,10 +786,10 @@ class AudioPlayer {
   _ensureShadowHighlightStyle(element) {
     const cssText = `
       .learnflow-active-reading { outline: 2px solid rgba(245, 158, 11, 0.65) !important; outline-offset: 2px !important; border-radius: 4px !important; }
-      .learnflow-block-highlight { background-color: rgba(250, 204, 21, 0.25) !important; outline: 2px solid rgba(245, 158, 11, 0.8) !important; outline-offset: 2px !important; border-radius: 4px !important; }
-      pre.learnflow-active-reading, table.learnflow-active-reading, figure.learnflow-active-reading { outline: 2px solid #f59e0b !important; outline-offset: 3px !important; }
-      ::highlight(learnflow-sentence) { background-color: rgba(250, 204, 21, 0.45); color: inherit; }
-      ::highlight(learnflow-word) { background-color: #f59e0b; color: #0f172a; }
+      .learnflow-block-highlight { outline: 2px solid rgba(217, 119, 6, 0.9) !important; outline-offset: 3px !important; border-radius: 4px !important; }
+      pre.learnflow-active-reading, pre.learnflow-block-highlight, table.learnflow-active-reading, figure.learnflow-active-reading { outline: 2px solid #d97706 !important; outline-offset: 3px !important; }
+      ::highlight(learnflow-sentence) { background-color: rgba(250, 204, 21, 0.2); text-decoration: underline; text-decoration-color: rgba(217, 119, 6, 0.55); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+      ::highlight(learnflow-word) { text-decoration: underline; text-decoration-color: #d97706; text-decoration-thickness: 3px; text-underline-offset: 3px; }
     `;
     const root = element?.getRootNode?.();
     if (root && typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && !root.getElementById('learnflow-shadow-style')) {
@@ -719,34 +827,29 @@ class AudioPlayer {
       range = this._rangeForOffsets(element, chunk.textStart, chunk.textEnd);
       if (range) win.CSS.highlights.set('learnflow-sentence', new win.Highlight(range));
     }
-    // Shadow DOM elements and non-text blocks (code, figure, table) get block tint + outline.
-    const inShadow = typeof ShadowRoot !== 'undefined' && element.getRootNode?.() instanceof ShadowRoot;
-    if (!range || inShadow) element.classList.add('learnflow-block-highlight');
-    if (Date.now() < (this.suppressAutoScrollUntil || 0)) return;
+    // Code, figures, and tables get an outline only. A sentence range keeps the text color.
+    const structural = chunk.type === 'code' || chunk.type === 'figure' || chunk.type === 'table';
+    if (structural || !range) element.classList.add('learnflow-block-highlight');
+    this._revealChunk(element, range, win);
+  }
 
-    const rect = range?.getBoundingClientRect() || element.getBoundingClientRect();
-    let scroller = element.parentElement || (element.getRootNode?.()?.host || null);
-    while (scroller && scroller !== doc.body && scroller !== doc.documentElement) {
-      const style = win.getComputedStyle(scroller);
-      if (/(auto|scroll)/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight) break;
-      scroller = scroller.parentElement || (scroller.getRootNode?.()?.host || null);
+  _revealChunk(element, range, win) {
+    if (Date.now() < (this.suppressAutoScrollUntil || 0)) return;
+    const rect = range?.getBoundingClientRect?.() || element.getBoundingClientRect();
+    const target = range?.startContainer?.nodeType === Node.ELEMENT_NODE
+      ? range.startContainer
+      : (range?.startContainer?.parentElement || element);
+    const inView = rect.width > 0 && rect.height > 0 && rect.top >= 72 && rect.bottom <= win.innerHeight - 72 && rect.left < win.innerWidth && rect.right > 0;
+    if (!inView) {
+      try { (target || element).scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch {}
     }
-    const nested = scroller && scroller !== doc.body && scroller !== doc.documentElement ? scroller : null;
-    const bounds = nested ? nested.getBoundingClientRect() : { top: 0, bottom: win.innerHeight };
-    const top = Math.max(0, bounds.top) + 40;
-    const bottom = Math.min(win.innerHeight, bounds.bottom) - 40;
-    if (rect.top < top || rect.bottom > bottom) {
-      const delta = rect.top < top ? rect.top - top : rect.bottom - bottom;
-      (nested || win).scrollBy({ top: delta, left: 0, behavior: 'instant' });
-    }
-    // If element lives inside a same-origin iframe whose outer page itself scrolls, bring it into outer viewport too.
     if (win !== window && win.frameElement) {
       const frameRect = win.frameElement.getBoundingClientRect();
-      const absTop = frameRect.top + rect.top;
-      const absBottom = frameRect.top + rect.bottom;
-      if (absTop < 60 || absBottom > window.innerHeight - 60) {
-        const outerDelta = absTop < 60 ? absTop - 80 : absBottom - (window.innerHeight - 80);
-        window.scrollBy({ top: outerDelta, left: 0, behavior: 'instant' });
+      const again = (range || element).getBoundingClientRect();
+      const absTop = frameRect.top + again.top;
+      const absBottom = frameRect.top + again.bottom;
+      if (absTop < 72 || absBottom > window.innerHeight - 72) {
+        try { win.frameElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch {}
       }
     }
   }
@@ -775,6 +878,7 @@ class AudioPlayer {
     if (range) {
       this._highlightedWindows.add(win);
       win.CSS.highlights.set('learnflow-word', new win.Highlight(range));
+      this._revealChunk(element, range, win, doc);
     }
   }
 

@@ -5,6 +5,15 @@
  */
 
 import { GDriveSync } from '../utils/gdrive.js';
+import {
+  canReadRemote,
+  isTrackableUrl,
+  mergeRemoteText,
+  prefersBlobDownload,
+  readRemoteDocument,
+  rememberVisit,
+  textToDownloadUrl
+} from '../utils/document_text.js';
 import '../utils/gemini_ai.js';
 import '../utils/firebase_ai_provider.js';
 import '../utils/ai_router.js';
@@ -162,14 +171,43 @@ function downloadFile(url, filename) {
       saveAs: false,
       conflictAction: 'overwrite'
     }, (downloadId) => {
-      if (chrome.runtime.lastError) {
-        console.warn('[LearnFlow] Download error for', filename, ':', chrome.runtime.lastError.message);
-        resolve({ success: false, error: chrome.runtime.lastError.message });
-      } else {
-        resolve({ success: true, downloadId, filename });
+      if (chrome.runtime.lastError || downloadId == null) {
+        console.warn('[LearnFlow] Download error for', filename, ':', chrome.runtime.lastError?.message);
+        resolve({ success: false, error: chrome.runtime.lastError?.message || 'Download failed' });
+        return;
       }
+      let settled = false;
+      const finish = (success, error = null) => {
+        if (settled) return;
+        settled = true;
+        chrome.downloads.onChanged.removeListener(onChanged);
+        resolve({ success, downloadId, filename, error });
+      };
+      const onChanged = (delta) => {
+        if (delta.id !== downloadId) return;
+        if (delta.state?.current === 'complete') finish(true);
+        if (delta.state?.current === 'interrupted') finish(false, delta.error?.current || 'Download interrupted');
+      };
+      chrome.downloads.onChanged.addListener(onChanged);
+      chrome.downloads.search({ id: downloadId }, (items) => {
+        const state = items?.[0]?.state;
+        if (state === 'complete') finish(true);
+        if (state === 'interrupted') finish(false, items[0].error || 'Download interrupted');
+      });
+      // The message handler stays alive until this resolves, which keeps a blob URL valid.
+      setTimeout(() => finish(true), 8000);
     });
   });
+}
+
+async function downloadText(text, filename) {
+  if (!prefersBlobDownload(text)) return downloadFile(textToDownloadUrl(text), filename);
+  const url = URL.createObjectURL(new Blob([text || ''], { type: 'text/markdown;charset=utf-8' }));
+  try {
+    return await downloadFile(url, filename);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 /**
@@ -182,14 +220,19 @@ async function saveToLocalDisk(payload) {
 
   const category = sanitize(payload.category || 'General', 35);
   const book = sanitize(payload.bookTitle || 'Tutorials', 55);
-  const chapter = sanitize(payload.chapterTitle || payload.title || 'Note', 55);
+  let chapter = sanitize(payload.chapterTitle || payload.title || 'Note', 140);
+  if (/^readme$/i.test(chapter)) {
+    try {
+      const parts = new URL(payload.url).pathname.split('/').filter(Boolean).slice(-2);
+      chapter = sanitize(parts.join(' ') || 'Page', 80);
+    } catch { chapter = 'Page'; }
+  }
 
   const folderPrefix = `${baseFolder}/${category}/${book}`;
   const mdFilename = `${folderPrefix}/${chapter}.md`;
 
-  // 1. Save clean UTF-8 Markdown file (zero base64 gibberish!)
-  const mdDataUrl = 'data:text/markdown;charset=utf-8,' + encodeURIComponent(payload.markdown || '');
-  const mdResult = await downloadFile(mdDataUrl, mdFilename);
+  // 1. Save clean UTF-8 Markdown. Long notes use a blob URL so they are not cut at 2MB.
+  const mdResult = await downloadText(payload.markdown || '', mdFilename);
 
   // 2. Save extracted figure/diagram/screenshot images into images/ subfolder
   const savedImages = [];
@@ -266,74 +309,37 @@ function advancePlaylist() {
 }
 
 /**
- * Extract canonical key for deduplicating exact URLs (e.g. YouTube videoId)
- */
-function getHistoryKey(urlStr) {
-  try {
-    const u = new URL(urlStr);
-    if (u.hostname.includes('youtube.com')) {
-      const vid = u.searchParams.get('v');
-      if (vid) return `yt:${vid}`;
-    }
-    // Strip hash fragments for normal articles/chapters
-    return `${u.origin}${u.pathname}${u.search}`;
-  } catch {
-    return urlStr;
-  }
-}
-
-/**
- * Determine whether a URL is a real content page vs noisy homepage/search clutter
- */
-function isTrackableUrl(urlStr) {
-  if (!urlStr || !urlStr.startsWith('http')) return false;
-  try {
-    const u = new URL(urlStr);
-    // Ignore search engines & blank utility pages
-    if (u.hostname.includes('google.com') && u.pathname.startsWith('/search')) return false;
-    // On YouTube, ONLY track actual videos, shorts, or playlists (NOT bare youtube.com/ homepage!)
-    if (u.hostname.includes('youtube.com')) {
-      const isVideo = u.pathname === '/watch' && u.searchParams.has('v');
-      const isShort = u.pathname.startsWith('/shorts/');
-      const isPlaylist = u.pathname === '/playlist' && u.searchParams.has('list');
-      return isVideo || isShort || isPlaylist;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Log exact page/video visit into history (with YouTube videoId deduplication & timestamp retention)
+ * Log exact page/video visit into history, including article text for export.
  */
 async function logPageVisit(payload) {
-  if (!isTrackableUrl(payload.url)) return;
-
-  const cleanTitle = (payload.title || '').replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube$/i, '').trim();
-  if (!cleanTitle || cleanTitle.toLowerCase() === 'youtube') return;
-
-  const data = await chrome.storage.local.get(['learnflow_history']);
-  let history = data.learnflow_history || [];
-
-  // Also clean out any legacy bare youtube.com/ entries
-  history = history.filter(item => isTrackableUrl(item.url));
-
-  const newKey = getHistoryKey(payload.url);
-  history = history.filter(item => getHistoryKey(item.url) !== newKey);
-
-  history.unshift({
-    title: cleanTitle,
-    url: payload.url,
-    siteType: payload.siteType || detectSiteTypeFromUrl(payload.url),
-    timestamp: payload.timestamp || Date.now()
-  });
-
-  if (history.length > 1000) {
-    history = history.slice(0, 1000);
+  if (!payload?.url || !isTrackableUrl(payload.url)) return;
+  let content = payload.content || '';
+  if (content.trim().length < 80 && canReadRemote(payload.url)) {
+    try {
+      const remote = await readRemoteDocument(payload.url);
+      if (remote) content = remote;
+    } catch (error) {
+      console.warn('[LearnFlow] Could not read remote document:', error.message);
+    }
   }
-
+  const data = await chrome.storage.local.get(['learnflow_history']);
+  const history = rememberVisit(data.learnflow_history || [], {
+    ...payload,
+    siteType: payload.siteType || detectSiteTypeFromUrl(payload.url),
+    content
+  });
   await chrome.storage.local.set({ learnflow_history: history });
+}
+
+async function enrichThinDocument(payload) {
+  if (!payload?.url || !canReadRemote(payload.url)) return payload;
+  try {
+    const remote = await readRemoteDocument(payload.url);
+    return mergeRemoteText(payload, remote);
+  } catch (error) {
+    console.warn('[LearnFlow] Remote document text unavailable:', error.message);
+    return payload;
+  }
 }
 
 /**
@@ -367,6 +373,27 @@ async function recordArchivedItem(payload, localResult, gdriveResult) {
 
 // Handle runtime messages
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.action === 'FETCH_YOUTUBE_WATCH') {
+    const videoId = String(message.videoId || '');
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+      sendResponse({ error: 'Invalid video' });
+      return false;
+    }
+    (async () => {
+      try {
+        const response = await fetch(`https://www.youtube.com/watch?v=${videoId}`, { signal: AbortSignal.timeout(12000) });
+        if (!response.ok) throw new Error('Video page unavailable');
+        const html = await response.text();
+        const marker = '"captionTracks":';
+        const idx = html.indexOf(marker);
+        sendResponse({ html: idx === -1 ? '' : html.slice(idx, idx + 80000) });
+      } catch (error) {
+        sendResponse({ error: error.message });
+      }
+    })();
+    return true;
+  }
+
   if (message.action === 'FETCH_FIGURE_IMAGE') {
     (async () => {
       try {
@@ -389,10 +416,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'ARCHIVE_PAGE') {
     (async () => {
       try {
-        const payload = message.payload;
+        const payload = await enrichThinDocument(message.payload || {});
         const localResult = await saveToLocalDisk(payload);
         const gdriveResult = await GDriveSync.upload(payload);
         await recordArchivedItem(payload, localResult, gdriveResult);
+        if (payload.url) {
+          await logPageVisit({
+            title: payload.title || payload.chapterTitle,
+            url: payload.url,
+            siteType: detectSiteTypeFromUrl(payload.url),
+            timestamp: Date.now(),
+            content: payload.markdown || ''
+          });
+        }
 
         sendResponse({
           success: localResult.success,
@@ -409,9 +445,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.action === 'LOG_PAGE_VISIT') {
-    logPageVisit(message.payload);
-    sendResponse({ success: true });
-    return false;
+    logPageVisit(message.payload)
+      .then(() => sendResponse({ success: true }))
+      .catch((error) => sendResponse({ success: false, error: error.message }));
+    return true;
   }
 
   if (message.action === 'SHOW_IN_FOLDER') {
@@ -444,7 +481,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         enqueue: false,
         onEvent: (event) => {
           if (!tabId) return;
-          if (event.type === 'word' || event.type === 'end' || event.type === 'error' || event.type === 'interrupted' || event.type === 'cancelled') {
+          if (event.type === 'start' || event.type === 'word' || event.type === 'sentence' || event.type === 'end' || event.type === 'error' || event.type === 'interrupted' || event.type === 'cancelled') {
             chrome.tabs.sendMessage(tabId, {
               action: 'TTS_EVENT',
               uttId,

@@ -7,6 +7,7 @@ class PlayerUI {
   constructor(audioPlayer, handlers = {}) {
     this.audioPlayer = audioPlayer;
     this.onArchiveRequest = handlers.onArchiveRequest || null;
+    this.onExtractCourse = handlers.onExtractCourse || null;
     this.onGeminiBriefRequest = handlers.onGeminiBriefRequest || null;
     this.onAddToQueueRequest = handlers.onAddToQueueRequest || null;
     this.onPlayRequest = handlers.onPlayRequest || null;
@@ -128,6 +129,7 @@ class PlayerUI {
           <button class="lf-pop-action-btn" id="lf-btn-restart" title="Restart from top of page">↺ Top</button>
           <button class="lf-pop-action-btn" id="lf-btn-stop">⏹ Stop</button>
           <button class="lf-pop-action-btn" id="lf-btn-pop-archive">💾 Save</button>
+          ${this.siteType === 'google_skills' ? '<button class="lf-pop-action-btn" id="lf-btn-pop-extract" title="Open cards and dropdowns on this page, then read and save it">Extract this page</button>' : ''}
         </div>
 
         <div class="lf-pop-actions">
@@ -172,6 +174,7 @@ class PlayerUI {
         <button class="learnflow-btn lf-gemini-btn" id="lf-btn-gemini" title="Ask Gemini: 2-Min Audio Brief (Alt+G)">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z"></path></svg>
         </button>
+        ${this.siteType === 'google_skills' ? '<button class="learnflow-btn lf-extract-btn" id="lf-btn-extract" title="Open cards and dropdowns on this page, then read and save it">Extract</button>' : ''}
         <button class="learnflow-btn" id="lf-btn-archive" title="Save clean Markdown + Figures + Tables">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
         </button>
@@ -352,6 +355,12 @@ class PlayerUI {
     };
     archiveBtn.addEventListener('click', triggerArchive);
     popArchiveBtn.addEventListener('click', triggerArchive);
+    const triggerExtract = () => {
+      popover.classList.remove('open');
+      if (this.onExtractCourse) this.onExtractCourse();
+    };
+    this.root.querySelector('#lf-btn-extract')?.addEventListener('click', triggerExtract);
+    this.root.querySelector('#lf-btn-pop-extract')?.addEventListener('click', triggerExtract);
 
     geminiBtn.addEventListener('click', () => {
       if (this.onGeminiBriefRequest) this.onGeminiBriefRequest();
@@ -388,6 +397,23 @@ class PlayerUI {
       if (popStatus) popStatus.textContent = msg;
       if (/figure|caption|image/i.test(msg)) this.root.querySelector('#lf-figure-status').textContent = msg;
       this.showToast(msg, 4000);
+    };
+
+    this.audioPlayer.onSpeechActivity = (kind, msg) => {
+      const equalizer = this.root.querySelector('#lf-sound-equalizer');
+      const playBtn = this.root.querySelector('#lf-btn-play');
+      const waiting = kind !== 'speaking';
+      if (equalizer) {
+        equalizer.classList.toggle('lf-waiting', waiting);
+        equalizer.title = msg || (waiting ? 'Working' : 'Speaking');
+      }
+      if (playBtn) playBtn.title = msg || 'Play / Pause (Alt+L)';
+      const popStatus = this.root.querySelector('#lf-pop-status');
+      if (popStatus && msg) popStatus.textContent = kind === 'speaking' ? 'Speaking' : msg;
+      if (!waiting) return;
+      const nav = this.root.querySelector('#lf-navigation-status');
+      if (nav) nav.textContent = msg;
+      this.showToast(msg, 7000);
     };
 
     this.audioPlayer.onSleepTick = (remainingSec) => {

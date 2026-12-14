@@ -14,7 +14,6 @@ class ContentExtractor {
     'nav', 'aside', 'footer', 'header', 'script', 'style', 'noscript',
     '#learnflow-player-root',
     'ql-header', 'ql-drawer', 'ql-sidenav', 'mat-sidenav', 'mat-drawer',
-    '[aria-hidden="true"]',
     '[role="navigation"]', '[role="complementary"]', '[role="banner"]',
     '[role="search"]', '[role="dialog"]', '[role="menu"]', '[role="toolbar"]',
     '[class*="sidebar" i]', '[class*="table-of-contents" i]',
@@ -103,7 +102,7 @@ class ContentExtractor {
 
     // Prefer chapter heading INSIDE contentEl (never grab sidebar H1!)
     if (contentEl) {
-      const innerHeading = contentEl.querySelector('h1, h2');
+      const innerHeading = this._querySelectorAllDeep(contentEl, 'h1, h2')[0];
       if (innerHeading && innerHeading.textContent.trim().length > 2) {
         chapterTitle = this._cleanText(innerHeading.textContent).trim();
       }
@@ -189,15 +188,25 @@ class ContentExtractor {
     }
 
     const innerHeading = contentEl ? this._querySelectorAllDeep(contentEl, 'h1, h2')[0] : null;
-    const titleEl = innerHeading || this._querySelectorAllDeep(document, 'h1.lab-title, h1, .headline-5')[0];
-    const title = titleEl ? this._cleanText(titleEl.textContent).trim() : document.title;
+    const heading = innerHeading ? this._cleanText(innerHeading.textContent).trim() : '';
+    const banner = this._pageBannerTitle(contentEl);
+    let bookTitle = 'Google Skills';
+    let chapterTitle = banner || heading || document.title;
+    try {
+      if (typeof CourseExtract !== 'undefined') {
+        const outline = CourseExtract.collectFromDocument(document, window.location.href);
+        const names = CourseExtract.namesForSave(window.location.href, heading, document.title, outline, banner);
+        bookTitle = names.bookTitle;
+        chapterTitle = names.chapterTitle;
+      }
+    } catch { /* keep the visible heading if the course list cannot be read */ }
 
     return {
       type: 'google_skills',
-      title,
+      title: chapterTitle,
       category: 'GoogleSkills',
-      bookTitle: 'Google Skills Tutorials',
-      chapterTitle: title,
+      bookTitle,
+      chapterTitle,
       url: window.location.href,
       contentEl: contentEl || document.body,
       chunks
@@ -236,20 +245,31 @@ class ContentExtractor {
     ];
 
     let contentEl = null;
-    for (const sel of contentSelectors) {
-      const el = document.querySelector(sel);
-      if (this._isValidMainContent(el)) {
+    let bestLen = 0;
+    const consider = (el) => {
+      if (!this._isValidMainContent(el)) return;
+      const len = this.readableTextLength(el);
+      // Prefer the longer article. When two containers hold the same lesson, keep the inner one.
+      if (len > bestLen + 40) {
+        bestLen = len;
         contentEl = el;
-        break;
+      } else if (contentEl && len >= bestLen - 40 && contentEl.contains(el) && !el.contains(contentEl)) {
+        contentEl = el;
       }
+    };
+    for (const sel of contentSelectors) {
+      this._querySelectorAllDeep(document, sel).forEach(consider);
     }
+    this._collectContentCandidates().forEach(consider);
 
     if (!contentEl) {
       contentEl = this._findBestMainContent();
     }
 
-    const innerH1 = contentEl?.querySelector('h1');
-    const title = innerH1 ? this._cleanText(innerH1.textContent).trim() : (document.querySelector('h1')?.textContent?.trim() || document.title);
+    const innerHeading = contentEl ? this._querySelectorAllDeep(contentEl, 'h1, h2, h3')[0] : null;
+    const title = innerHeading
+      ? this._cleanText(innerHeading.textContent).trim()
+      : (this._querySelectorAllDeep(document, 'h1')[0]?.textContent?.trim() || document.title);
 
     return {
       type: 'generic',
@@ -268,24 +288,143 @@ class ContentExtractor {
   }
 
   /**
+   * Navigation chrome, plus aria-hidden regions that are actually invisible.
+   * Visible article text marked aria-hidden is kept: several docs sites do that.
+   */
+  static _pageBannerTitle(contentEl) {
+    const selectors = [
+      'h1.lab-title', '.lab-title', '.ql-lab-title', '.headline-5',
+      'ql-lab-header h1', 'header h1', '[role="banner"] h1', 'h1'
+    ];
+    const seen = new Set();
+    for (const sel of selectors) {
+      for (const el of this._querySelectorAllDeep(document, sel)) {
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        if (contentEl && el !== contentEl && contentEl.contains(el)) continue;
+        if (el.closest?.('nav, aside, footer, #learnflow-player-root')) continue;
+        const text = this._cleanText(el.textContent || '').trim();
+        if (!text) continue;
+        if (typeof CourseExtract !== 'undefined' && CourseExtract.isWeakTitle(text)) continue;
+        if (typeof CourseExtract === 'undefined' && text.length < 12) continue;
+        return text;
+      }
+    }
+    return '';
+  }
+
+  static _isInChrome(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    try {
+      if (el.matches(this.EXCLUDED_ANCESTORS) || el.closest(this.EXCLUDED_ANCESTORS)) return true;
+    } catch {
+      return false;
+    }
+    const hidden = typeof el.closest === 'function' ? el.closest('[aria-hidden="true"]') : null;
+    if (!hidden) return false;
+    try {
+      const view = hidden.ownerDocument?.defaultView || window;
+      const style = view.getComputedStyle(hidden);
+      if (style.display === 'none' || style.visibility === 'hidden') return true;
+      const rect = hidden.getBoundingClientRect();
+      if (rect.width < 2 && rect.height < 2) return true;
+    } catch {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Controls that move around the course: next, previous, outlines, progress, and download.
+   * A sentence inside the lesson is kept.
+   */
+  static _isNavigationUtterance(text) {
+    const spoken = (text || '').replace(/\s+/g, ' ').trim();
+    if (spoken.length < 2) return true;
+    if (spoken.length > 110) return false;
+    if (/^(step|activity|task|page)\s+\d+\s*[:.\-–—]\s+\S.{6,}/i.test(spoken)) return false;
+    if (/[.!?]/.test(spoken) && spoken.length > 48) return false;
+    const compact = spoken.replace(/[|•·]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (/^(next|previous|prev|back|continue|close|menu|home|contents|table of contents|download( document)?|mark as complete|completed|skip( to content)?|open menu|close menu|show more|show less|copy( link)?|share|print|feedback|sign in|log in|log out|logout|back to course|back to (the )?lab|view course|course outline|lab outline|overview)$/i.test(compact)) return true;
+    if (/^(previous|next)(\s+(page|activity|step|lab|chapter|section|lesson))?$/i.test(compact)) return true;
+    if (/^(activity|step|page|section|lesson)\s+\d+(\s+of\s+\d+)?$/i.test(compact)) return true;
+    if (/^\d{1,3}\s*%(\s+complete)?$/i.test(compact)) return true;
+    if (/^\d+\s*(\/|of)\s*\d+$/i.test(compact)) return true;
+    if (/^\d+\s*(min|mins|minutes|hr|hrs|hours)$/i.test(compact)) return true;
+    const token = /^(next|previous|prev|back|continue|menu|home|download|document|complete|completed|skip|copy|share|close|outline|contents|page|activity|lab|course|step|section|lesson|to|the|of|as|mark|and|a)$/i;
+    const words = compact.split(' ');
+    return words.length > 0 && words.length <= 5 && words.every(word => token.test(word.replace(/[^a-z0-9%]/gi, '')));
+  }
+
+  static _isNavigationBlock(el) {
+    if (!el?.closest) return false;
+    const selector = [
+      '[class*="pagination" i]', '[class*="pager" i]', '[aria-label*="pagination" i]',
+      '[class*="prev-next" i]', '[class*="prevnext" i]', '[class*="next-prev" i]',
+      '[class*="course-outline" i]', '[class*="activity-outline" i]', '[class*="activity-list" i]',
+      '[class*="course-nav" i]', '[class*="lab-nav" i]', '[class*="step-nav" i]',
+      '[class*="progress-bar" i]', '[class*="course-progress" i]', '[class*="completion-status" i]',
+      '[role="tablist"]',
+      'ql-course-outline', 'ql-activity-outline', 'ql-progress', 'ql-lab-nav', 'ql-footer', 'ql-header'
+    ].join(', ');
+    try { return el.matches(selector) || !!el.closest(selector); }
+    catch { return false; }
+  }
+
+  static _isLinkMenu(el) {
+    const list = el?.matches?.('ul, ol') ? el : el?.closest?.('ul, ol');
+    if (!list) return false;
+    const items = Array.from(list.children || []).filter(child => child.tagName === 'LI');
+    if (items.length < 3) return false;
+    const activityLink = (anchor) => /\/(course_templates|focuses|documents|activities|labs)\//.test(anchor?.getAttribute?.('href') || '');
+    let linkOnly = 0;
+    let activityLinks = 0;
+    for (const item of items) {
+      const text = (item.textContent || '').replace(/\s+/g, ' ').trim();
+      const anchor = item.querySelector?.('a[href]');
+      if (anchor && activityLink(anchor)) activityLinks += 1;
+      const linkText = (anchor?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (anchor && linkText && linkText.length >= text.length * 0.85 && !/[.!?].{12,}/.test(text)) linkOnly += 1;
+    }
+    if (activityLinks >= 3 && activityLinks >= items.length * 0.6) return true;
+    return items.length >= 6 && linkOnly >= items.length * 0.8;
+  }
+
+  /**
+   * Text length including open and closed shadow roots. innerText stops at the shadow boundary.
+   */
+  static readableTextLength(root) {
+    let length = 0;
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (node.parentElement && this._isInChrome(node.parentElement)) return;
+        length += (node.textContent || '').trim().length;
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
+      if (node.nodeType === Node.ELEMENT_NODE && this._isInChrome(node)) return;
+      const shadow = node.nodeType === Node.ELEMENT_NODE ? this._shadowRoot(node) : null;
+      if (shadow) walk(shadow);
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return length;
+  }
+
+  /**
    * Verify an element is visible, has substantial prose, and is NOT a sidebar/nav/TOC
    */
   static _isValidMainContent(el) {
     if (!el || el === document.body || el === document.documentElement) return false;
     if (el.id === 'learnflow-player-root') return false;
-    try {
-      if (el.matches(this.EXCLUDED_ANCESTORS) || el.closest(this.EXCLUDED_ANCESTORS)) {
-        return false;
-      }
-    } catch {
-      // ignore selector error
-    }
+    if (this._isInChrome(el)) return false;
 
     const rect = el.getBoundingClientRect();
     if (rect.width < 200 || rect.height < 60) return false;
 
     const paragraphs = this._querySelectorAllDeep(el, 'p');
-    const textLen = (el.innerText || el.textContent || '').trim().length;
+    const textLen = this.readableTextLength(el);
     if (textLen < 80) return false;
 
     // Check link density: TOCs and sidebars are mostly <a> links!
@@ -300,28 +439,24 @@ class ContentExtractor {
    * while strictly ignoring TOCs, sidebars, drawers, and navigation chrome.
    */
   static _findBestMainContent() {
-    const candidates = Array.from(document.querySelectorAll('main, article, section, div'));
+    const candidates = Array.from(this._collectContentCandidates());
     let bestEl = null;
     let bestScore = 0;
 
     for (const el of candidates) {
       if (el === document.body || el.id === 'learnflow-player-root') continue;
-      try {
-        if (el.matches(this.EXCLUDED_ANCESTORS) || el.closest(this.EXCLUDED_ANCESTORS)) continue;
-      } catch {
-        continue;
-      }
+      if (this._isInChrome(el)) continue;
 
       const rect = el.getBoundingClientRect();
       // Main reading column must be reasonably wide and visible
       if (rect.width < 320 || rect.height < 150) continue;
 
-      const paragraphs = Array.from(el.querySelectorAll('p'));
+      const paragraphs = this._querySelectorAllDeep(el, 'p');
       if (paragraphs.length < 2) continue;
 
       let pTextLen = 0;
       for (const p of paragraphs) {
-        if (p.closest(this.EXCLUDED_ANCESTORS)) continue;
+        if (this._isInChrome(p)) continue;
         pTextLen += (p.textContent || '').trim().length;
       }
 
@@ -330,8 +465,9 @@ class ContentExtractor {
       const linkDensity = this._getLinkDensity(el);
       if (linkDensity > 0.45) continue; // Skip TOCs and link lists
 
-      // Score favors rich paragraph prose with low link density and tight container wrapping
-      const totalLen = Math.max(1, (el.textContent || '').trim().length);
+      // Score favors rich paragraph prose with low link density and tight container wrapping.
+      // readableTextLength includes open and closed shadow roots, unlike textContent.
+      const totalLen = Math.max(1, this.readableTextLength(el));
       const proseRatio = pTextLen / totalLen;
       const score = pTextLen * (1 - linkDensity) * (0.5 + proseRatio);
 
@@ -345,11 +481,38 @@ class ContentExtractor {
     return bestEl || document.querySelector('main, article') || document.body;
   }
 
+  static _shadowRoot(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      return globalThis.chrome?.dom?.openOrClosedShadowRoot?.(node) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  static _collectContentCandidates() {
+    const nodes = new Set(document.querySelectorAll('main, article, section, div'));
+    const visit = (root) => {
+      if (!root?.querySelectorAll) return;
+      let elements = [];
+      try { elements = root.querySelectorAll('*'); } catch { return; }
+      for (const el of elements) {
+        const shadow = this._shadowRoot(el);
+        if (!shadow) continue;
+        nodes.add(el);
+        visit(shadow);
+      }
+    };
+    visit(document.body || document.documentElement);
+    return nodes;
+  }
+
   static _getLinkDensity(el) {
-    const totalLen = (el.textContent || '').trim().length;
+    const totalLen = Math.max((el.textContent || '').trim().length, this.readableTextLength(el));
     if (totalLen === 0) return 1;
     let linkLen = 0;
-    el.querySelectorAll('a').forEach(a => {
+    this._querySelectorAllDeep(el, 'a').forEach(a => {
       linkLen += (a.textContent || '').trim().length;
     });
     return linkLen / totalLen;
@@ -376,11 +539,15 @@ class ContentExtractor {
       } catch {
         // ignore invalid selector
       }
+      // The root can be the shadow host itself. querySelectorAll does not enter its shadow.
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const ownShadow = ContentExtractor._shadowRoot(node);
+        if (ownShadow) walk(ownShadow);
+      }
       const all = node.querySelectorAll('*');
       for (const el of all) {
-        if (el.shadowRoot) {
-          walk(el.shadowRoot);
-        }
+        const shadow = ContentExtractor._shadowRoot(el);
+        if (shadow) walk(shadow);
       }
     };
 
@@ -428,9 +595,7 @@ class ContentExtractor {
       if (node.nodeType === Node.TEXT_NODE) {
         const parent = node.parentElement;
         if (!parent) return;
-        try {
-          if (parent.matches(this.EXCLUDED_ANCESTORS) || parent.closest(this.EXCLUDED_ANCESTORS)) return;
-        } catch {}
+        if (this._isInChrome(parent)) return;
         const style = window.getComputedStyle(parent);
         if (style.display === 'none' || style.visibility === 'hidden') return;
 
@@ -446,16 +611,15 @@ class ContentExtractor {
         const sentences = text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) || [text];
         sentences.forEach(s => {
           const clean = s.trim();
-          if (clean.length > 3) {
+          if (clean.length > 3 && !this._isNavigationUtterance(clean)) {
             chunks.push({ type: 'text', text: clean, element: blockEl });
           }
         });
         return;
       }
 
-      if (node.shadowRoot) {
-        collectTextNodes(node.shadowRoot);
-      }
+      const shadow = node.nodeType === Node.ELEMENT_NODE ? this._shadowRoot(node) : null;
+      if (shadow) collectTextNodes(shadow);
       for (const child of node.childNodes) {
         collectTextNodes(child);
       }
@@ -486,20 +650,9 @@ class ContentExtractor {
 
     elements.forEach(el => {
       // Skip if inside an excluded navigation/sidebar/TOC/widget container
-      try {
-        if (el.matches(this.EXCLUDED_ANCESTORS) || el.closest(this.EXCLUDED_ANCESTORS)) {
-          return;
-        }
-      } catch {
-        // ignore
-      }
+      if (this._isInChrome(el) || this._isNavigationBlock(el) || this._isLinkMenu(el)) return;
 
-      // Skip hidden elements unless they belong to an interactive tab/accordion/flashcard/process panel
-      const style = (el.ownerDocument?.defaultView || window).getComputedStyle(el);
-      const inInteractivePanel = !!el.closest?.(
-        '[role="tabpanel"], .tab-pane, ql-tab-panel, md-tab-panel, sl-tab-panel, details, .blocks-tabs, .blocks-accordion, .block-flashcards, .block-process, [aria-roledescription="carousel"]'
-      );
-      if (!inInteractivePanel && (style.display === 'none' || style.visibility === 'hidden')) return;
+      if (this._isHiddenFromReading(el)) return;
 
       // Skip if already consumed by a parent block (table, pre, figure)
       let ancestor = el.parentElement;
@@ -532,12 +685,12 @@ class ContentExtractor {
       // 2. TABLE
       if (tag === 'table') {
         visitedNodes.add(el);
-        const { spokenFallback, rawTableText } = this._parseTableForSpeech(el);
-        if (spokenFallback) {
+        const parsed = this._parseTableForSpeech(el);
+        for (const text of parsed.spokenParts) {
           chunks.push({
             type: 'table',
-            text: spokenFallback,
-            rawTableText,
+            text,
+            rawTableText: parsed.rawTableText,
             element: el,
             spokenText: null
           });
@@ -629,7 +782,7 @@ class ContentExtractor {
         const leading = sentence.segment.length - sentence.segment.trimStart().length;
         const trimmed = sentence.segment.trim();
         const spoken = this._cleanText(trimmed).trim();
-        if (!spoken) continue;
+        if (!spoken || this._isNavigationUtterance(spoken)) continue;
         chunks.push({
           type: 'text',
           text: spoken,
@@ -641,7 +794,156 @@ class ContentExtractor {
       }
     });
 
-    return chunks;
+    return this._orderReadingChunks(rootEl, chunks);
+  }
+
+  /**
+   * Speech used to keep only p/li/heading hits. Lesson text in divs, custom elements,
+   * and the introduction of a nested list was saved in the note and then never spoken.
+   * Walk the same tree as the note and insert that text where it appears on the page.
+   */
+  static _orderReadingChunks(rootEl, chunks) {
+    const grouped = new Map();
+    const loose = [];
+    for (const chunk of chunks || []) {
+      if (chunk?.element?.nodeType === Node.ELEMENT_NODE) {
+        if (!grouped.has(chunk.element)) grouped.set(chunk.element, []);
+        grouped.get(chunk.element).push(chunk);
+      } else loose.push(chunk);
+    }
+    const ordered = [];
+    const seen = new Set();
+
+    const pushProse = (element, raw, baseOffset) => {
+      const pieces = typeof Intl.Segmenter === 'function'
+        ? Array.from(new Intl.Segmenter(element.ownerDocument?.documentElement?.lang || 'en', { granularity: 'sentence' }).segment(raw))
+        : Array.from(raw.matchAll(/[^.!?]+(?:[.!?]+(?:["”’']+)?(?=\s|$)|$)/g), match => ({ segment: match[0], index: match.index }));
+      for (const sentence of pieces) {
+        const leading = sentence.segment.length - sentence.segment.trimStart().length;
+        const trimmed = sentence.segment.trim();
+        const spoken = this._cleanText(trimmed).trim();
+        if (spoken.length < 2 || this._isNavigationUtterance(spoken)) continue;
+        ordered.push({
+          type: 'text',
+          text: spoken,
+          element,
+          headingLevel: 0,
+          textStart: baseOffset + sentence.index + leading,
+          textEnd: baseOffset + sentence.index + leading + trimmed.length
+        });
+      }
+    };
+
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+        for (const child of node.childNodes) walk(child);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (this._skipReadingNode(node)) return;
+      const known = grouped.get(node);
+      if (known) {
+        if (!seen.has(node)) {
+          seen.add(node);
+          ordered.push(...known);
+        }
+        return;
+      }
+
+      const tag = node.tagName.toLowerCase();
+      if (tag === 'code') {
+        const rawCode = node.textContent || '';
+        const block = rawCode.includes('\n') || rawCode.trim().length > 80;
+        if (block) {
+          const cls = `${node.className || ''} ${node.parentElement?.className || ''}`;
+          ordered.push({
+            type: 'code',
+            text: rawCode.replace(/[\u00AD\u200B\uFEFF]/g, '').replace(/\r\n/g, '\n').trim(),
+            lang: cls.match(/lang(?:uage)?-([a-zA-Z0-9+#_-]+)/)?.[1] || '',
+            element: node,
+            spokenText: null
+          });
+          return;
+        }
+      }
+
+      const shadow = this._shadowRoot(node);
+      const source = shadow && this._shadowHasRenderable(shadow) ? shadow : node;
+      let direct = '';
+      let directStart = 0;
+      let offset = 0;
+      const flush = () => {
+        if (this._cleanText(direct).trim().length >= 2) pushProse(node, direct, directStart);
+        direct = '';
+      };
+      for (const child of source.childNodes) {
+        if (child.nodeType === Node.ELEMENT_NODE && child.tagName === 'SLOT') {
+          flush();
+          const assigned = typeof child.assignedNodes === 'function' ? child.assignedNodes({ flatten: true }) : [];
+          const slotKids = assigned.length ? assigned : Array.from(child.childNodes);
+          for (const slotChild of slotKids) {
+            if (slotChild.nodeType === Node.TEXT_NODE || slotChild.nodeType === Node.CDATA_SECTION_NODE) {
+              if (!direct) directStart = offset;
+              direct += slotChild.textContent || '';
+              offset += (slotChild.textContent || '').length;
+            } else {
+              flush();
+              const before = offset;
+              walk(slotChild);
+              offset = before + (slotChild.textContent || '').length;
+            }
+          }
+          continue;
+        }
+        if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE) {
+          if (!direct) directStart = offset;
+          direct += child.textContent || '';
+          offset += (child.textContent || '').length;
+          continue;
+        }
+        flush();
+        const before = offset;
+        walk(child);
+        offset = before + (child.textContent || '').length;
+      }
+      flush();
+    };
+
+    try { walk(rootEl); }
+    catch { return chunks; }
+    for (const [element, list] of grouped) {
+      if (!seen.has(element)) ordered.push(...list);
+    }
+    ordered.push(...loose);
+    return ordered.filter(chunk => chunk.type !== 'text' || !this._isNavigationUtterance(chunk.text));
+  }
+
+  static _skipReadingNode(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    if (el.id === 'learnflow-player-root') return true;
+    const tag = el.tagName.toLowerCase();
+    if (['script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe', 'button', 'input', 'select', 'textarea', 'svg', 'canvas', 'video', 'audio', 'template'].includes(tag)) return true;
+    return this._isInChrome(el) || this._isNavigationBlock(el) || this._isLinkMenu(el) || this._isHiddenFromReading(el);
+  }
+
+  static _isHiddenFromReading(el) {
+    let style;
+    try { style = (el.ownerDocument?.defaultView || window).getComputedStyle(el); }
+    catch { return false; }
+    return style.display === 'none' || style.visibility === 'hidden';
+  }
+
+  static _shadowHasRenderable(shadow) {
+    try {
+      if (shadow.querySelector('slot, img, picture, video, svg, canvas, table, pre, p, li, h1, h2, h3')) return true;
+    } catch { /* ignore */ }
+    for (const el of shadow.querySelectorAll('*')) {
+      const tag = el.tagName;
+      if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'LINK' || tag === 'SLOT') continue;
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -658,23 +960,30 @@ class ContentExtractor {
     if (!matrix.length) return { spokenFallback: '', rawTableText: '' };
 
     const headers = matrix[0];
-    const spokenParts = ['Table summary.'];
+    const body = matrix.slice(1);
+    const spokenParts = [];
+    const describe = (row) => row.map((val, colIdx) => {
+      const h = headers[colIdx] || `Column ${colIdx + 1}`;
+      return val ? `${h}: ${val}` : '';
+    }).filter(Boolean).join('. ');
 
-    for (let i = 1; i < Math.min(matrix.length, 8); i++) {
-      const row = matrix[i];
-      const rowDesc = row.map((val, colIdx) => {
-        const h = headers[colIdx] || `Column ${colIdx + 1}`;
-        return val ? `${h}: ${val}` : '';
-      }).filter(Boolean).join('. ');
-      if (rowDesc) spokenParts.push(rowDesc);
-    }
-
-    if (matrix.length > 8) {
-      spokenParts.push(`And ${matrix.length - 8} more rows.`);
+    if (!body.length) {
+      const headerLine = headers.filter(Boolean).join(', ');
+      if (headerLine) spokenParts.push(`Table. ${headerLine}`);
+    } else {
+      for (let start = 0; start < body.length; start += 8) {
+        const parts = [start === 0 ? 'Table summary.' : 'Table continued.'];
+        for (const row of body.slice(start, start + 8)) {
+          const rowDesc = describe(row);
+          if (rowDesc) parts.push(rowDesc);
+        }
+        if (parts.length > 1) spokenParts.push(parts.join(' '));
+      }
     }
 
     const rawTableText = matrix.map(r => r.join(' | ')).join('\n');
     return {
+      spokenParts,
       spokenFallback: spokenParts.join(' '),
       rawTableText
     };

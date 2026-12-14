@@ -21,24 +21,24 @@ class MarkdownBuilder {
       return { markdown: '', images: [] };
     }
 
-    // Build a map of live <img> elements by src so we can read loaded pixels via canvas if fetch is blocked
+    // Build a map of live <img> elements by src so we can read loaded pixels via canvas if fetch is blocked.
+    // querySelectorAll does not enter open shadow roots, where skills.google and many docs keep figures.
     const liveImgMap = new Map();
-    rootElement.querySelectorAll('img').forEach(img => {
-      if (img.src) liveImgMap.set(img.src, img);
-      const rawSrc = img.getAttribute('src');
-      if (rawSrc) liveImgMap.set(rawSrc, img);
-    });
+    this._indexImages(rootElement, liveImgMap);
 
-    const clone = rootElement.cloneNode(true);
+    // cloneNode() drops shadow trees, so a note saved from those pages had a title and no article.
+    const clone = this._materialize(rootElement);
+    if (!clone) return { markdown: '', images: [] };
 
-    // Aggressively remove UI chrome, sidebars, TOCs, buttons, and our own widget
+    // Aggressively remove UI chrome, sidebars, TOCs, buttons, and our own widget.
+    // Do not strip [aria-hidden="true"]: visible article text is often marked that way,
+    // and the materialized nodes are detached so their real visibility can no longer be checked.
     const removeSelectors = [
       'script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe',
       'button', 'input', 'select', 'textarea',
       '#learnflow-player-root',
       '[role="navigation"]', '[role="complementary"]', '[role="banner"]',
       '[role="search"]', '[role="dialog"]', '[role="menu"]', '[role="toolbar"]',
-      '[aria-hidden="true"]',
       '[class*="sidebar" i]', '[class*="toc" i]', '[class*="drawer" i]',
       '[data-testid*="toc" i]', '[data-testid*="sidebar" i]',
       '[class*="copy-button" i]', '[class*="copyButton" i]',
@@ -75,6 +75,160 @@ class MarkdownBuilder {
   static async elementToMarkdown(rootElement, options = {}) {
     const res = await this.elementToMarkdownWithAssets(rootElement, options);
     return res.markdown;
+  }
+
+  /**
+   * Copy a live element, including open shadow roots and assigned slot content.
+   * Hidden chrome is omitted using the live element's layout, not the detached copy.
+   */
+  static _materialize(node) {
+    if (!node) return null;
+    if (node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE) {
+      return (node.ownerDocument || document).createTextNode(node.textContent || '');
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return null;
+    if (this._shouldSkipLiveNode(node)) return null;
+
+    const el = node.cloneNode(false);
+    if (node.tagName === 'IMG') {
+      const liveSrc = node.currentSrc || node.src;
+      if (liveSrc && !el.getAttribute('src')) el.setAttribute('src', liveSrc);
+    }
+
+    const shadow = this._shadowRoot(node);
+    const source = shadow && this._shadowHasRenderable(shadow) ? shadow : node;
+    for (const child of source.childNodes) {
+      if (child.nodeType === Node.ELEMENT_NODE && child.tagName === 'SLOT') {
+        const assigned = typeof child.assignedNodes === 'function' ? child.assignedNodes({ flatten: true }) : [];
+        const slotNodes = assigned.length ? assigned : Array.from(child.childNodes);
+        for (const slotChild of slotNodes) {
+          const built = this._materialize(slotChild);
+          if (built) el.appendChild(built);
+        }
+        continue;
+      }
+      const built = this._materialize(child);
+      if (built) el.appendChild(built);
+    }
+    return el;
+  }
+
+  static _shadowRoot(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      return globalThis.chrome?.dom?.openOrClosedShadowRoot?.(node) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  static _shadowHasRenderable(shadow) {
+    try {
+      if (shadow.querySelector('slot, img, picture, video, svg, canvas, table, pre')) return true;
+    } catch { /* ignore */ }
+    for (const el of shadow.querySelectorAll('*')) {
+      const tag = el.tagName;
+      if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'LINK' || tag === 'SLOT') continue;
+      return true;
+    }
+    return false;
+  }
+
+  static _shouldSkipLiveNode(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (node.id === 'learnflow-player-root') return true;
+    const tag = node.tagName.toLowerCase();
+    if (['script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe', 'button', 'input', 'select', 'textarea'].includes(tag)) {
+      return true;
+    }
+    try {
+      if (node.matches([
+        '[role="navigation"]', '[role="complementary"]', '[role="banner"]',
+        '[role="search"]', '[role="dialog"]', '[role="menu"]', '[role="toolbar"]',
+        '[class*="sidebar" i]', '[class*="toc" i]', '[class*="drawer" i]',
+        '[data-testid*="toc" i]', '[data-testid*="sidebar" i]',
+        '[class*="copy-button" i]', '[class*="copyButton" i]',
+        '.ad', '.ads', '.sr-only', '.visually-hidden'
+      ].join(','))) return true;
+    } catch { /* unusual element */ }
+
+    // Only drop aria-hidden subtrees that are actually invisible. Visible article
+    // text is frequently marked aria-hidden and must stay in the saved note.
+    if (node.getAttribute('aria-hidden') === 'true') {
+      try {
+        const view = node.ownerDocument?.defaultView || window;
+        const style = view.getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        if (style.display === 'none' || style.visibility === 'hidden' || (rect.width < 2 && rect.height < 2)) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static _indexImages(root, map) {
+    const visit = (node) => {
+      if (!node) return;
+      if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'IMG') {
+        if (node.src) map.set(node.src, node);
+        const rawSrc = node.getAttribute('src');
+        if (rawSrc) map.set(rawSrc, node);
+        const dataSrc = node.getAttribute('data-src');
+        if (dataSrc) map.set(dataSrc, node);
+      }
+      const shadow = node.nodeType === Node.ELEMENT_NODE ? this._shadowRoot(node) : null;
+      if (shadow) visit(shadow);
+      for (const child of node.childNodes || []) visit(child);
+    };
+    visit(root);
+  }
+
+  /**
+   * Turn the reader's ordered chunks into Markdown when the DOM copy missed the article
+   * (closed shadow roots, or the lesson living in another frame).
+   */
+  static chunksToMarkdown(chunks) {
+    const blocks = [];
+    let buf = null;
+    const flush = () => {
+      if (!buf) return;
+      blocks.push(buf.kind === 'h' ? `${'#'.repeat(buf.level)} ${buf.text}` : buf.text);
+      buf = null;
+    };
+
+    for (const chunk of chunks || []) {
+      const text = (chunk?.text || '').trim();
+      if (!text && chunk?.type !== 'figure') continue;
+      if (chunk.type === 'code') {
+        flush();
+        blocks.push('```' + (chunk.lang || '') + '\n' + text + '\n```');
+      } else if (chunk.type === 'table') {
+        flush();
+        blocks.push((chunk.rawTableText || text).trim());
+      } else if (chunk.type === 'figure') {
+        flush();
+        const caption = (chunk.caption || text || 'Figure').trim();
+        blocks.push(`*${caption}*`);
+      } else if (chunk.headingLevel) {
+        if (buf?.kind === 'h' && buf.level === chunk.headingLevel && buf.element === chunk.element) {
+          buf.text += ' ' + text;
+        } else {
+          flush();
+          buf = { kind: 'h', level: chunk.headingLevel, text, element: chunk.element || null };
+        }
+      } else if (buf?.kind === 'p' && buf.element === (chunk.element || null)) {
+        buf.text += ' ' + text;
+      } else {
+        flush();
+        buf = { kind: 'p', text, element: chunk.element || null };
+      }
+    }
+    flush();
+    return blocks.join('\n\n').trim();
   }
 
   static _cleanText(text) {
