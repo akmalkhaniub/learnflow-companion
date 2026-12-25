@@ -378,6 +378,7 @@ test('Redirected Next links without an explicit destination URL still auto-resum
 test('Speech keeps lesson sentences and leaves course navigation labels out', () => {
   const context = vm.createContext({
     console,
+    URL,
     Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_FRAGMENT_NODE: 11 },
     document: { documentElement: { lang: 'en' } }
   });
@@ -390,6 +391,18 @@ test('Speech keeps lesson sentences and leaves course navigation labels out', ()
   assert.equal(speech._isNavigationUtterance('Create a Cloud Storage bucket and confirm the project.'), false);
   assert.equal(speech._isNavigationUtterance('Activity 2: Create a Cloud Storage bucket'), false);
   assert.equal(speech._isNavigationUtterance('Open Cloud Console'), false);
+  assert.equal(speech._isNavigationUtterance('Send feedback'), true);
+  assert.equal(speech.isHelpSurface('https://support.google.com/cloud/answer/1', 'Help Center', 'How can we help'), true);
+  assert.equal(speech.isHelpSurface('https://support.google.com/inapp/api.js', 'Help options', 'How can we help you? Browse help topics'), true);
+  assert.equal(speech.isHelpSurface('https://www.skills.google/focuses/168149', 'Secure Agent Tools', 'Task 1. Set up the environment and open Cloud Console.'), false);
+  const bundle = 'https://storage.googleapis.com/cloud-training/cls-html5-courses/T-AIATDB-A/1.0.0/T-AIATDB-A/index.html#/lessons/qhyzv9OCV2Hfm8Bh_zC-WYUo2pEn8rcZ';
+  assert.equal(speech.isActivityLessonUrl(bundle), true);
+  assert.equal(speech.sameFrameDocument(bundle, bundle.split('#')[0]), true);
+  assert.equal(speech.isHelpSurface(bundle, 'Build AI agents with enterprise databases', 'This lesson introduces Cloud SQL and AlloyDB.'), false);
+  assert.equal(speech.isActivityLessonUrl('https://www.skills.google/paths/4525/course_templates/1436/html_bundles/644422'), false);
+  const lesson = speech.chunksFromPlainText('Send feedback\nCreate a Cloud Storage bucket and confirm the project.');
+  assert.equal(lesson.length, 1);
+  assert.match(lesson[0].text, /Create a Cloud Storage bucket and confirm the project/);
 });
 
 test('Embedded lesson videos keep the video URL and transcript URL with the page note', () => {

@@ -244,6 +244,23 @@ figure.learnflow-active-reading {
   background: rgba(217, 119, 6, 0.35);
 }
 
+.learnflow-btn.lf-speed-btn {
+  width: auto;
+  min-width: 28px;
+  height: 22px;
+  border-radius: 999px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+}
+
+.learnflow-btn.lf-speed-btn:hover {
+  background: rgba(56, 189, 248, 0.28);
+}
+
 .learnflow-btn-primary {
   background: var(--lf-primary);
   color: white;

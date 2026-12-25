@@ -452,6 +452,7 @@ def run_tests():
                     await player._speakChunk(0);
                     const progressBefore = document.querySelector('#lf-progress-text').textContent;
                     window.__completionUtterance.onend();
+                    await new Promise(r => setTimeout(r, 100));
                     return {progressBefore, progressAfter: document.querySelector('#lf-progress-text').textContent};
                 }});
                 return result.result;

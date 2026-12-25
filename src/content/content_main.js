@@ -12,36 +12,71 @@
 
     try { window.top.postMessage({ type: 'LEARNFLOW_FRAME_READY' }, '*'); } catch {}
 
+    const replyToParent = (payload) => {
+      try { window.parent.postMessage(payload, '*'); }
+      catch { try { window.top.postMessage(payload, '*'); } catch { /* this frame cannot answer */ } }
+    };
+
+    const readThisFrame = () => {
+      const res = ContentExtractor.extract();
+      let chunks = res?.chunks || [];
+      if (chunks.length < 4) {
+        const fallback = ContentExtractor._extractVisibleTextFallback(document.body);
+        if (fallback.length > chunks.length) chunks = fallback;
+      }
+      return chunks;
+    };
+
+    const readNestedFrames = (parentReqId) => new Promise((resolve) => {
+      const frames = ContentExtractor._querySelectorAllDeep(document, 'iframe');
+      if (!frames.length) { resolve([]); return; }
+      const nestedId = `${parentReqId}_sub`;
+      const nested = [];
+      const onNested = (ev) => {
+        if (ev.data?.type === 'LEARNFLOW_FRAME_CHUNKS' && ev.data.reqId === nestedId && Array.isArray(ev.data.chunks)) {
+          nested.push(...ev.data.chunks);
+        }
+      };
+      window.addEventListener('message', onNested);
+      frames.forEach(frame => {
+        try { frame.contentWindow?.postMessage({ type: 'LEARNFLOW_EXTRACT_FRAME', reqId: nestedId }, '*'); } catch { /* nested frame blocked */ }
+      });
+      setTimeout(() => {
+        window.removeEventListener('message', onNested);
+        resolve(nested);
+      }, 700);
+    });
+
     window.addEventListener('message', (event) => {
       if (event.data?.type === 'LEARNFLOW_EXTRACT_FRAME') {
-        try {
-          const res = ContentExtractor.extract();
-          let chunks = res?.chunks || [];
-          if (!chunks.length) {
-            chunks = ContentExtractor._extractVisibleTextFallback(document.body);
-          }
-          frameChunks = chunks;
-          const serializable = chunks.map((c, idx) => ({
-            type: c.type || 'text',
-            text: c.text,
-            lang: c.lang || '',
-            caption: c.caption || '',
-            rawTableText: c.rawTableText || '',
-            headingLevel: c.headingLevel || 0,
-            frameChunkIndex: idx
-          }));
-          const textLength = serializable.reduce((sum, c) => sum + (c.text?.length || 0), 0);
-          const hasNextButton = !!AutoNavigator.findNextTarget();
-          window.top.postMessage({
-            type: 'LEARNFLOW_FRAME_CHUNKS',
-            reqId: event.data.reqId,
-            textLength,
-            hasNextButton,
-            chunks: serializable
-          }, '*');
-        } catch {
-          // Ignore restricted frame errors
-        }
+        const reqId = event.data.reqId;
+        readNestedFrames(reqId).then((nestedChunks) => {
+          try {
+            let chunks = readThisFrame();
+            const textSize = list => (list || []).reduce((sum, chunk) => sum + (chunk.text?.length || 0), 0);
+            if (textSize(nestedChunks) > textSize(chunks) + 40) chunks = nestedChunks;
+            frameChunks = chunks;
+            const serializable = chunks.map((c, idx) => ({
+              type: c.type || 'text',
+              text: c.text,
+              lang: c.lang || '',
+              caption: c.caption || '',
+              rawTableText: c.rawTableText || '',
+              headingLevel: c.headingLevel || 0,
+              frameChunkIndex: idx
+            }));
+            const textLength = serializable.reduce((sum, c) => sum + (c.text?.length || 0), 0);
+            replyToParent({
+              type: 'LEARNFLOW_FRAME_CHUNKS',
+              reqId,
+              href: location.href,
+              title: document.title || '',
+              textLength,
+              hasNextButton: !!AutoNavigator.findNextTarget(),
+              chunks: serializable
+            });
+          } catch { /* this frame had no readable lesson */ }
+        }).catch(() => {});
       } else if (event.data?.type === 'LEARNFLOW_HIGHLIGHT_FRAME_CHUNK') {
         try {
           const c = frameChunks[event.data.chunkIndex];
@@ -61,7 +96,7 @@
           framePlayer._clearHighlight();
         } catch {}
       } else if (event.data?.type === 'LEARNFLOW_PLAY_VIDEO') {
-        try { LessonVideo.playLocal(document); } catch { /* this frame may have no player yet */ }
+        try { LessonVideo.play(document); } catch { /* this frame may have no player yet */ }
       } else if (event.data?.type === 'LEARNFLOW_CLICK_NEXT') {
         try {
           const nextEl = AutoNavigator.findNextTarget();
@@ -163,6 +198,8 @@
     const data = await chrome.storage.local.get(['learnflow_play_progress']);
     const saved = (data.learnflow_play_progress || {})[key];
     if (saved && saved.index >= 0 && saved.index < audioPlayer.chunks.length) {
+      const drift = saved.total ? Math.abs(saved.total - audioPlayer.chunks.length) / saved.total : 0;
+      if (drift > 0.35) return null;
       audioPlayer.seekTo(saved.index);
       return saved;
     }
@@ -175,6 +212,7 @@
   };
 
   let mainContentFrameWindow = null;
+  let lessonFrameHref = '';
 
   const proseLength = (value) => (value || '').replace(/[`#>*_\[\]|()!-]/g, '').replace(/\s+/g, ' ').trim().length;
 
@@ -190,12 +228,20 @@
     }
     const reqId = `lf_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     const replies = [];
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener('message', onMsg);
+      resolve(replies);
+    };
     const onMsg = (ev) => {
       if (ev.data?.type === 'LEARNFLOW_FRAME_CHUNKS' && ev.data.reqId === reqId && Array.isArray(ev.data.chunks)) {
         replies.push({
           win: ev.source,
+          href: ev.data.href || '',
+          title: ev.data.title || '',
           textLength: ev.data.textLength || 0,
-          hasNextButton: !!ev.data.hasNextButton,
           chunks: ev.data.chunks.map(c => ({ ...c, element: null }))
         });
       }
@@ -204,11 +250,89 @@
     iframes.forEach(frame => {
       try { frame.contentWindow?.postMessage({ type: 'LEARNFLOW_EXTRACT_FRAME', reqId }, '*'); } catch { /* restricted frame */ }
     });
-    setTimeout(() => {
-      window.removeEventListener('message', onMsg);
-      resolve(replies);
-    }, 550);
+    const direct = ContentExtractor._extractFromAccessibleIframes();
+    if (direct?.chunks?.length) {
+      const textLength = direct.chunks.reduce((sum, chunk) => sum + (chunk.text?.length || 0), 0);
+      replies.push({
+        win: direct.chunks.find(chunk => chunk.frameWindow)?.frameWindow || null,
+        textLength,
+        direct: true,
+        chunks: direct.chunks
+      });
+    }
+    setTimeout(finish, 1700);
   });
+
+  const chooseLessonFrame = (replies, shellLength) => {
+    const ranked = (replies || [])
+      .filter(reply => reply.chunks?.length && reply.textLength > 60)
+      .filter(reply => !ContentExtractor.isHelpSurface(reply.href, reply.title, reply.chunks.map(chunk => chunk.text).join('\n')))
+      .sort((a, b) => b.textLength - a.textLength);
+    const best = ranked[0];
+    if (!best) return null;
+    if (best.textLength > shellLength + 40 || shellLength < 240) return best;
+    return null;
+  };
+
+  const readEveryFrame = () => new Promise((resolve) => {
+    let settled = false;
+    const finish = (frames) => {
+      if (settled) return;
+      settled = true;
+      resolve(frames || []);
+    };
+    try {
+      chrome.runtime.sendMessage({ action: 'READ_ALL_FRAMES' }, (response) => {
+        if (chrome.runtime.lastError) {
+          finish([]);
+          return;
+        }
+        finish(response?.frames || []);
+      });
+    } catch {
+      finish([]);
+    }
+    setTimeout(() => finish([]), 8000);
+  });
+
+  const adoptLongerFrameText = async () => {
+    const currentText = (extractedData?.chunks || []).map(chunk => chunk.text || '').join('\n');
+    const currentLen = currentText.length;
+    const activity = ContentExtractor.activityFrameTarget();
+    const frames = (await readEveryFrame())
+      .filter(frame => frame?.text && !ContentExtractor.isHelpSurface(frame.href, frame.title, frame.text));
+    if (activity?.src) {
+      const match = frames.find(frame => ContentExtractor.sameFrameDocument(frame.href, activity.src));
+      const plain = ContentExtractor.chunksFromPlainText(match?.text || '');
+      const plainLen = plain.reduce((sum, chunk) => sum + (chunk.text?.length || 0), 0);
+      if (plainLen > 80) {
+        extractedData.chunks = plain;
+        lessonFrameHref = activity.src;
+        if (activity.title && (typeof CourseExtract === 'undefined' || !CourseExtract.isWeakTitle(activity.title))) {
+          extractedData.title = activity.title;
+          extractedData.chapterTitle = activity.title;
+        }
+        return true;
+      }
+      extractedData.chunks = [];
+      lessonFrameHref = '';
+      return false;
+    }
+    if (currentLen > 500 && !ContentExtractor.isHelpSurface(location.href, document.title, currentText)) return false;
+    const lessonFrames = frames.filter(frame => /skills\.google|cloudskillsboost|qwiklabs|course_templates|\/focuses\/|\/documents\/|\/labs\/|storage\.googleapis\.com\/cloud-training/i.test(frame.href || ''));
+    const pool = lessonFrames.some(frame => frame.text.length > 200) ? lessonFrames : frames;
+    let best = '';
+    for (const frame of pool) {
+      if (frame.text.length > best.length) best = frame.text;
+    }
+    const plain = ContentExtractor.chunksFromPlainText(best);
+    const plainLen = plain.reduce((sum, chunk) => sum + (chunk.text?.length || 0), 0);
+    if (plainLen > currentLen + 180) {
+      extractedData.chunks = plain;
+      return true;
+    }
+    return false;
+  };
 
   /**
    * Ensure fresh extraction of the main reading area (critical for O'Reilly/skills.google SPAs & multi-frame docs!)
@@ -221,32 +345,41 @@
       mainContentFrameWindow = null;
       extractedData = ContentExtractor.extract();
 
+      const activity = ContentExtractor.activityFrameTarget();
       const topTextLen = (extractedData.chunks || []).reduce((s, c) => s + (c.text?.length || 0), 0);
       const iframes = ContentExtractor._querySelectorAllDeep(document, 'iframe');
 
-      // On multi-frame pages (like skills.google), top frame often holds only a short heading/shell.
-      // Query ALL iframes (including inside Shadow DOM) and pick the main content frame!
-      if (iframes.length > 0) {
+      // Prefer queryFrameChunks() FIRST so cross-origin & same-origin lesson frames preserve
+      // mainContentFrameWindow + frameChunkIndex / DOM elements for live text & word highlighting!
+      let gotFrameWithHighlight = false;
+      if (iframes.length > 0 && (activity || topTextLen < 400 || (extractedData.chunks?.length || 0) < 8)) {
         const frameReplies = await queryFrameChunks();
-
-        if (frameReplies.length > 0) {
-          // Pick the frame with the richest content (preferring frames that also have a Next button)
-          frameReplies.sort((a, b) => (b.textLength + (b.hasNextButton ? 500 : 0)) - (a.textLength + (a.hasNextButton ? 500 : 0)));
-          const best = frameReplies[0];
-          if (best && best.chunks.length > 0 && best.textLength > topTextLen + 120) {
-            const seen = new Set((extractedData.chunks || []).map(chunk => (chunk.text || '').replace(/\s+/g, ' ').trim()));
-            const extra = best.chunks.filter(chunk => {
-              const key = (chunk.text || '').replace(/\s+/g, ' ').trim();
-              if (!key || seen.has(key)) return false;
-              seen.add(key);
-              return true;
-            });
-            if (extra.length) {
-              mainContentFrameWindow = best.win;
-              extractedData.chunks = [...(extractedData.chunks || []), ...extra];
-            }
-          }
+        let best = null;
+        if (activity?.src) {
+          const matching = frameReplies.filter(r => r.chunks?.length && ContentExtractor.sameFrameDocument(r.href, activity.src));
+          best = matching.sort((a, b) => b.textLength - a.textLength)[0] || null;
         }
+        if (!best) {
+          best = chooseLessonFrame(frameReplies, topTextLen);
+        }
+        if (best && best.textLength > 80) {
+          mainContentFrameWindow = best.win || null;
+          extractedData.chunks = best.chunks;
+          lessonFrameHref = activity?.src || best.href || '';
+          if (best.direct && best.chunks[0]?.element) {
+            extractedData.contentEl = best.chunks[0].element.ownerDocument?.body || extractedData.contentEl;
+          }
+          if (activity?.title && (typeof CourseExtract === 'undefined' || !CourseExtract.isWeakTitle(activity.title))) {
+            extractedData.title = activity.title;
+            extractedData.chapterTitle = activity.title;
+          }
+          gotFrameWithHighlight = true;
+        }
+      }
+
+      // Only fall back to plain-text READ_ALL_FRAMES when a lesson iframe exists and the frame bridge could not read it
+      if (!gotFrameWithHighlight && (iframes.length > 0 || activity)) {
+        await adoptLongerFrameText();
       }
       lastExtractedUrl = getCanonicalUrl();
       lastExtractedText = (extractedData.chunks || []).map(c => c.text || '').join('\n') || extractedData.contentEl?.textContent || null;
@@ -270,20 +403,40 @@
       await video.play();
       return;
     }
-    try { LessonVideo.play(document); } catch { /* the page can still be read when no video is embedded */ }
-    if (!resumeArticle && audioPlayer.isPaused && lastExtractedUrl === getCanonicalUrl()) {
+    const hasEmbeddedVideo = typeof LessonVideo !== 'undefined' && LessonVideo.find(document).length > 0;
+    let videoStarted = false;
+    try { videoStarted = !!(typeof LessonVideo !== 'undefined' && LessonVideo.play(document)); } catch { /* the page can still be read when no video is embedded */ }
+    const queuedText = (audioPlayer.chunks || []).map(chunk => chunk.text || '').join(' ').trim();
+    const activity = ContentExtractor.activityFrameTarget();
+    const queuedIsHelp = ContentExtractor.isHelpSurface(location.href, document.title, queuedText);
+    const needActivity = !!(activity && lessonFrameHref !== activity.src);
+    const shellQueue = ContentExtractor._querySelectorAllDeep(document, 'iframe').length > 0
+      && !mainContentFrameWindow
+      && queuedText.length < 240;
+    if (queuedIsHelp) await clearPlayProgress();
+    if (shellQueue || queuedIsHelp || needActivity) {
+      await ensureFreshExtraction(true);
+    } else if (!resumeArticle && audioPlayer.isPaused && lastExtractedUrl === getCanonicalUrl()) {
       audioPlayer.play();
       return;
     }
-    if (playbackMode === 'article' && audioPlayer.isPlaying && lastExtractedUrl === getCanonicalUrl()) return;
+    if (!shellQueue && !queuedIsHelp && !needActivity && playbackMode === 'article' && audioPlayer.isPlaying && lastExtractedUrl === getCanonicalUrl()) return;
     if (playbackMode !== 'article') await ensureFreshExtraction(true);
-    if (audioPlayer.isPaused && lastExtractedUrl === getCanonicalUrl()) {
+    if (!shellQueue && !queuedIsHelp && !needActivity && audioPlayer.isPaused && lastExtractedUrl === getCanonicalUrl()) {
       audioPlayer.play();
       return;
     }
     const data = await ensureFreshExtraction(lastExtractedUrl !== getCanonicalUrl() || !audioPlayer.chunks.length);
+    const extractedLen = (data?.chunks || []).reduce((sum, c) => sum + (c.text?.length || 0), 0);
+    if ((hasEmbeddedVideo || videoStarted) && extractedLen < 240) {
+      if (playerUI.isVisible()) playerUI.showToast('▶ Playing lesson video (transcript saved with notes)');
+      return;
+    }
     if (!data || !data.chunks?.length) {
-      throw new Error('No readable content found on this page.');
+      const frames = ContentExtractor._querySelectorAllDeep(document, 'iframe');
+      throw new Error(frames.length || ContentExtractor.activityFrameTarget()
+        ? 'The lesson frame is still loading. Press Play again in a moment.'
+        : 'No readable content found on this page.');
     }
     if (audioPlayer.currentIndex === 0) {
       const saved = await restorePlayProgress();
@@ -381,10 +534,12 @@
         let chunks = data.chunks || [];
         const domProse = proseLength(mdContent);
         if (domProse < 600 && ContentExtractor._querySelectorAllDeep(document, 'iframe').length) {
-          const frameReplies = await queryFrameChunks();
-          frameReplies.sort((a, b) => (b.textLength + (b.hasNextButton ? 500 : 0)) - (a.textLength + (a.hasNextButton ? 500 : 0)));
-          if (frameReplies[0]?.chunks?.length && frameReplies[0].textLength > domProse) {
-            chunks = chunks.concat(frameReplies[0].chunks);
+          if (mainContentFrameWindow && (audioPlayer.chunks || []).length) {
+            chunks = audioPlayer.chunks;
+          } else {
+            const frameReplies = await queryFrameChunks();
+            const best = chooseLessonFrame(frameReplies, domProse);
+            if (best) chunks = best.chunks;
           }
         }
         const chunkMarkdown = MarkdownBuilder.chunksToMarkdown(chunks);
@@ -413,13 +568,20 @@
           videoSection = LessonVideo.toMarkdown(videos);
         } catch { /* the page note is still saved when the video URL cannot be read */ }
 
-        const fullMarkdown = `# ${data.chapterTitle}\n\n` +
-          `**Book / Source:** ${data.bookTitle}\n` +
-          `**Source URL:** [${window.location.href}](${window.location.href})\n` +
-          `**Archived At:** ${new Date().toLocaleString()}\n\n---\n\n` +
-          mdContent +
-          (videoSection ? `\n\n${videoSection}` : '') +
-          flashcardSection;
+        const noteParts = [
+          '# ' + (data.chapterTitle || 'Page'),
+          '',
+          '**Book / Source:** ' + (data.bookTitle || ''),
+          '**Source URL:** ' + window.location.href,
+          '**Archived At:** ' + new Date().toLocaleString(),
+          '',
+          '---',
+          '',
+          mdContent || '',
+          videoSection || '',
+          flashcardSection || ''
+        ];
+        const fullMarkdown = noteParts.join('\n');
 
         archivePayload = {
           title: data.title,
@@ -1079,6 +1241,12 @@
         return;
       }
 
+      const spoken = (audioPlayer.chunks || []).map(chunk => chunk.text || '').join(' ').trim();
+      const hasPendingFrame = ContentExtractor._querySelectorAllDeep(document, 'iframe').length > 0 || !!ContentExtractor.activityFrameTarget();
+      if ((hasPendingFrame && spoken.length < 80) || /^send feedback$/i.test(spoken)) {
+        playerUI.showToast('The lesson text has not loaded yet. Press Play again in a moment.', 6000);
+        return;
+      }
       if (playerUI.autoAdvance) {
         await nextPageNow(delay);
       } else {
@@ -1108,7 +1276,16 @@
       await ensureFreshExtraction(true);
       const chunks = extractedData?.chunks || [];
       const text = chunks.map(c => c.text || '').join('\n') || extractedData?.contentEl?.textContent || '';
-      if (chunks.length && (previousText === null || text !== previousText)) {
+      const hasIframes = ContentExtractor._querySelectorAllDeep(document, 'iframe').length > 0 || !!ContentExtractor.activityFrameTarget();
+      const hasVideo = typeof LessonVideo !== 'undefined' && LessonVideo.find(document).length > 0;
+      const isShellOnly = hasIframes && !mainContentFrameWindow && text.length < 240 && chunks.length < 3;
+
+      if (hasVideo && text.length < 240) {
+        try { LessonVideo.play(document); } catch {}
+        playerUI.showToast('▶ Playing next lesson video');
+        return;
+      }
+      if (chunks.length && (!isShellOnly || attempt >= 14) && (previousText === null || text !== previousText)) {
         if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
           audioPlayer._useChromeTts = true;
         }
@@ -1132,6 +1309,7 @@
       currentUrl = getCanonicalUrl();
       extractedData = null;
       lastExtractedUrl = null;
+      lessonFrameHref = '';
       audioPlayer.stop();
 
       setTimeout(reportCurrentVisit, 1500);
@@ -1160,10 +1338,23 @@
         const previousText = lastExtractedText;
         extractedData = null;
         lastExtractedUrl = null;
+        lessonFrameHref = '';
         audioPlayer.stop();
         resumeNextPage(previousText).catch(error => playerUI.showToast(error.message));
-      } else if (playerUI.isVisible() && !audioPlayer.isPlaying && !mainContentFrameWindow) {
-        setTimeout(() => ensureFreshExtraction(true).catch(() => {}), 400);
+      } else if (!mainContentFrameWindow && !audioPlayer.isPlaying) {
+        const before = (audioPlayer.chunks || []).reduce((sum, chunk) => sum + (chunk.text?.length || 0), 0);
+        setTimeout(async () => {
+          try {
+            if (audioPlayer.isPlaying) return;
+            await ensureFreshExtraction(true);
+            const after = (extractedData?.chunks || []).reduce((sum, chunk) => sum + (chunk.text?.length || 0), 0);
+            if (after > before + 80 && playerUI.isVisible() && !audioPlayer.isPlaying) {
+              audioPlayer.stop();
+              audioPlayer.currentIndex = 0;
+              audioPlayer.setQueue(extractedData.chunks);
+            }
+          } catch { /* the shell can still be read if the frame never answers */ }
+        }, 400);
       }
     }
   });

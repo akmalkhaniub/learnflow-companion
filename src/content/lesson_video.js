@@ -80,6 +80,72 @@ class LessonVideo {
     catch { return ''; }
   }
 
+  static parseTranscript(raw) {
+    const src = String(raw || '').trim();
+    if (!src) return '';
+    const decodeEntities = (s) => s
+      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+    const fmtTime = (sec) => {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    };
+
+    // 1. YouTube XML timedtext (<text start="12.3" dur="4.0">...</text> or <p t="12300">)
+    const lines = [];
+    const xmlMatches = [...src.matchAll(/<text\b[^>]*start="([^"]+)"[^>]*>([\s\S]*?)<\/text>/gi)];
+    if (xmlMatches.length) {
+      for (const m of xmlMatches) {
+        const clean = decodeEntities(m[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+        if (clean) lines.push(`[${fmtTime(m[1])}] ${clean}`);
+      }
+      return lines.join('\n');
+    }
+    const pMatches = [...src.matchAll(/<p\b[^>]*t="(\d+)"[^>]*>([\s\S]*?)<\/p>/gi)];
+    if (pMatches.length) {
+      for (const m of pMatches) {
+        const clean = decodeEntities(m[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+        if (clean) lines.push(`[${fmtTime(Number(m[1]) / 1000)}] ${clean}`);
+      }
+      return lines.join('\n');
+    }
+
+    // 2. WebVTT / SRT captions
+    if (/^WEBVTT/i.test(src) || /\d{2}:\d{2}\.\d{3}\s*-->/.test(src)) {
+      const blocks = src.replace(/^WEBVTT[^\n]*\n*/i, '').split(/\r?\n\r?\n+/);
+      for (const b of blocks) {
+        const rows = b.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+        const tsIdx = rows.findIndex(r => r.includes('-->'));
+        if (tsIdx === -1) continue;
+        const ts = rows[tsIdx].split('-->')[0].trim().replace(/\.\d+$/, '');
+        const body = decodeEntities(rows.slice(tsIdx + 1).join(' ').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+        if (body) lines.push(`[${ts}] ${body}`);
+      }
+      return lines.join('\n');
+    }
+    return '';
+  }
+
+  static fetchTranscriptText(url) {
+    return new Promise(resolve => {
+      if (!url || typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+        resolve('');
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage({ action: 'FETCH_TRANSCRIPT_TEXT', url }, response => {
+          if (chrome.runtime.lastError || !response?.text) {
+            resolve('');
+            return;
+          }
+          resolve(this.parseTranscript(response.text));
+        });
+      } catch { resolve(''); }
+    });
+  }
+
   static toMarkdown(items) {
     const list = (items || []).filter(item => item?.videoUrl);
     if (!list.length) return '';
@@ -88,6 +154,9 @@ class LessonVideo {
       const label = list.length > 1 ? `Video ${index + 1}` : 'Video';
       lines.push(`- **${label}:** ${item.videoUrl}`);
       if (item.transcriptUrl) lines.push(`- **Transcript:** ${item.transcriptUrl}`);
+      if (item.transcriptText) {
+        lines.push('', `### ${label} Transcript`, '', item.transcriptText, '');
+      }
     });
     return `${lines.join('\n')}\n\n`;
   }
@@ -169,8 +238,12 @@ class LessonVideo {
   static async describe(doc) {
     const items = this.find(doc).slice(0, 4);
     const pending = items.map(async item => {
-      if (item.transcriptUrl || !item.videoId) return;
-      item.transcriptUrl = await this.fetchTranscriptUrl(item.videoId);
+      if (!item.transcriptUrl && item.videoId) {
+        item.transcriptUrl = await this.fetchTranscriptUrl(item.videoId);
+      }
+      if (item.transcriptUrl && !item.transcriptText) {
+        item.transcriptText = await this.fetchTranscriptText(item.transcriptUrl);
+      }
     });
     await Promise.race([
       Promise.all(pending),
@@ -180,45 +253,63 @@ class LessonVideo {
   }
 
   static playLocal(doc) {
+    let started = false;
     for (const video of this._deep(doc, 'video')) {
       if (video.closest?.('#learnflow-player-root')) continue;
-      try { video.play(); } catch { /* autoplay can reject */ }
+      started = true;
+      try {
+        const res = video.play();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {
+            try {
+              video.muted = true;
+              video.play().catch(() => {});
+            } catch {}
+          });
+        }
+      } catch { /* autoplay can reject */ }
     }
-    const button = this._deep(doc, 'button, [role="button"]').find(el => {
+    const button = this._deep(doc, 'button, [role="button"], .ytp-large-play-button, .ytp-play-button').find(el => {
       if (el.closest?.('#learnflow-player-root, nav, header, footer')) return false;
+      if (el.matches?.('.ytp-large-play-button')) return true;
       const label = `${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''}`.replace(/\s+/g, ' ').trim();
-      return /^(play|play video|watch video)$/i.test(label);
+      return /^(play|play video|watch video|play \(k\))$/i.test(label);
     });
-    try { button?.click(); } catch { /* the player control may already be open */ }
+    if (button) {
+      started = true;
+      try { button.click(); } catch { /* the player control may already be open */ }
+    }
+    return started;
   }
 
   static play(doc) {
-    this.playLocal(doc);
+    let started = this.playLocal(doc);
     for (const frame of this._deep(doc, 'iframe')) {
       if (frame.closest?.('#learnflow-player-root')) continue;
       const src = frame.getAttribute?.('src') || frame.src || frame.getAttribute?.('data-src') || '';
-      if (!this.canonicalUrl(src)) continue;
-      if (frame.dataset?.lfVideoArmed === '1') {
-        try { frame.contentWindow?.postMessage({ type: 'LEARNFLOW_PLAY_VIDEO' }, '*'); } catch { /* cross-origin */ }
-        continue;
-      }
-      if (frame.dataset) frame.dataset.lfVideoArmed = '1';
-      const allow = frame.getAttribute?.('allow') || '';
-      if (!/autoplay/i.test(allow)) frame.setAttribute('allow', allow ? `${allow}; autoplay` : 'autoplay');
-      try {
-        const url = new URL(src, location.href);
-        if (this.videoIdFromUrl(src) && url.searchParams.get('autoplay') !== '1') {
-          url.searchParams.set('autoplay', '1');
-          url.searchParams.set('enablejsapi', '1');
-          frame.src = url.toString();
-          continue;
+      const isVideoFrame = !!this.canonicalUrl(src);
+      const isLessonFrame = typeof ContentExtractor !== 'undefined' && (
+        ContentExtractor.isActivityLessonUrl?.(src) ||
+        /skills\.google|cloudskillsboost|qwiklabs/i.test(src)
+      );
+      if (!isVideoFrame && !isLessonFrame) continue;
+      started = true;
+
+      if (isVideoFrame) {
+        const allow = frame.getAttribute?.('allow') || '';
+        if (!/autoplay/i.test(allow)) frame.setAttribute('allow', allow ? `${allow}; autoplay` : 'autoplay');
+        if (this.videoIdFromUrl(src)) {
+          try {
+            frame.contentWindow?.postMessage(JSON.stringify({ event: 'command', func: 'playVideo', args: '' }), '*');
+          } catch {}
         }
-      } catch { /* post the play message below */ }
+      }
       try {
         frame.contentWindow?.postMessage({ type: 'LEARNFLOW_PLAY_VIDEO' }, '*');
-        frame.contentWindow?.postMessage({ method: 'play' }, '*');
-      } catch { /* the frame can still start from autoplay */ }
+        if (isVideoFrame) frame.contentWindow?.postMessage({ method: 'play' }, '*');
+      } catch { /* cross-origin */ }
     }
+    return started;
   }
 }
 

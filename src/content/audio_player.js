@@ -20,6 +20,8 @@ class AudioPlayer {
     this._useChromeTts = false;
     this._activeUttId = null;
     this._ttsHandler = null;
+    this._wordFallbackTimer = null;
+    this._gotRealWordEvent = false;
     this._highlightedElements = new Set();
     this._highlightedWindows = new Set();
 
@@ -49,8 +51,52 @@ class AudioPlayer {
     });
   }
 
+  _stopWordFallback() {
+    if (this._wordFallbackTimer) {
+      clearTimeout(this._wordFallbackTimer);
+      this._wordFallbackTimer = null;
+    }
+  }
+
+  _emitWordHighlight(chunk, textToSpeak, charIndex, charLength) {
+    if (chunk.element) {
+      this._highlightWord(chunk.element, textToSpeak, charIndex, charLength, chunk);
+    } else if (this.onRemoteWord) {
+      this.onRemoteWord(chunk, textToSpeak, charIndex, charLength);
+    }
+  }
+
+  _armWordFallback(textToSpeak, chunk, isCurrent) {
+    this._stopWordFallback();
+    this._gotRealWordEvent = false;
+    if (!textToSpeak || chunk?.type !== 'text') return;
+
+    const words = [];
+    for (const m of textToSpeak.matchAll(/\S+/g)) {
+      words.push({ index: m.index, length: m[0].length, text: m[0] });
+    }
+    if (!words.length) return;
+
+    // Wait 320ms; if real TTS word-boundary events arrive, never run the estimated fallback.
+    this._wordFallbackTimer = setTimeout(() => {
+      if (this._gotRealWordEvent || !isCurrent()) return;
+      let wi = 0;
+      const step = () => {
+        if (this._gotRealWordEvent || !isCurrent() || wi >= words.length) return;
+        const w = words[wi++];
+        this._emitWordHighlight(chunk, textToSpeak, w.index, w.length);
+        const rate = Math.max(0.6, Number(this.rate) || 1.0);
+        const baseMs = Math.max(110, (115 + w.length * 42) / rate);
+        const punctPause = /[.!?]$/.test(w.text) ? 220 / rate : (/[,;:]$/.test(w.text) ? 110 / rate : 0);
+        this._wordFallbackTimer = setTimeout(step, Math.round(baseMs + punctPause));
+      };
+      step();
+    }, 320);
+  }
+
   _cancelSpeech() {
     this._clearStallWatch();
+    this._stopWordFallback();
     try { this.synth.cancel(); } catch {}
     if (this._activeUttId) {
       this._activeUttId = null;
@@ -282,7 +328,7 @@ class AudioPlayer {
   }
 
   setRate(newRate) {
-    this.rate = Math.max(0.6, Math.min(1.6, newRate));
+    this.rate = Math.max(0.6, Math.min(2.0, newRate));
     if (this.isPlaying) {
       this.playbackGeneration++;
       this._cancelSpeech();
@@ -445,12 +491,10 @@ class AudioPlayer {
     this.currentUtterance.onboundary = (event) => {
       if (!isCurrent() || chunk.type !== 'text') return;
       if (event.name === 'word') {
+        this._gotRealWordEvent = true;
+        this._stopWordFallback();
         this._noteSpeechActivity();
-        if (chunk.element) {
-          this._highlightWord(chunk.element, textToSpeak, event.charIndex, event.charLength, chunk);
-        } else if (this.onRemoteWord) {
-          this.onRemoteWord(chunk, textToSpeak, event.charIndex, event.charLength);
-        }
+        this._emitWordHighlight(chunk, textToSpeak, event.charIndex, event.charLength);
       }
     };
 
@@ -460,12 +504,14 @@ class AudioPlayer {
       started = true;
       this._noteSpeechActivity();
       this._signal('speaking', 'Speaking');
+      this._armWordFallback(textToSpeak, chunk, isCurrent);
       if (startWatchdog) { clearTimeout(startWatchdog); startWatchdog = null; }
     };
 
     this.currentUtterance.onend = () => {
       started = true;
       this._clearStallWatch();
+      this._stopWordFallback();
       if (startWatchdog) { clearTimeout(startWatchdog); startWatchdog = null; }
       if (!isCurrent()) return;
       this.currentIndex++;
@@ -516,10 +562,14 @@ class AudioPlayer {
     this._clearStallWatch();
     this._speechPulse = Date.now();
     this._heardSpeech = false;
+    const expectedMs = Math.round((String(textToSpeak || '').length * 115) / Math.max(0.6, this.rate));
+    const heardLimit = Math.max(15000, expectedMs + 8000);
+    const activeCeiling = Math.max(25000, expectedMs + 15000);
     const tick = () => {
       if (!isCurrent()) return;
       const idle = Date.now() - (this._speechPulse || 0);
-      const limit = this._heardSpeech ? 8000 : 2500;
+      const stillSpeaking = !this._useChromeTts && !!this.synth?.speaking;
+      const limit = this._heardSpeech ? (stillSpeaking ? activeCeiling : heardLimit) : 4000;
       if (idle < limit) {
         this._stallTimer = this._later(tick, 1000);
         return;
@@ -556,18 +606,19 @@ class AudioPlayer {
         if (ev.type === 'start') this._signal('speaking', 'Speaking');
       }
       if (ev.type === 'word' && chunk.type === 'text') {
-        if (chunk.element) {
-          this._highlightWord(chunk.element, textToSpeak, ev.charIndex, ev.length || 0, chunk);
-        } else if (this.onRemoteWord) {
-          this.onRemoteWord(chunk, textToSpeak, ev.charIndex, ev.length || 0);
-        }
+        this._gotRealWordEvent = true;
+        this._stopWordFallback();
+        this._emitWordHighlight(chunk, textToSpeak, ev.charIndex, ev.length || 0);
       } else if (ev.type === 'end') {
         this._clearStallWatch();
+        this._stopWordFallback();
         this._activeUttId = null;
         this._ttsHandler = null;
         this.currentIndex++;
         this._speakChunk(this.currentIndex);
       } else if (ev.type === 'error') {
+        this._clearStallWatch();
+        this._stopWordFallback();
         this._activeUttId = null;
         this._ttsHandler = null;
         this._useChromeTts = false;
@@ -591,8 +642,12 @@ class AudioPlayer {
     }, (res) => {
       if (chrome.runtime.lastError || !res?.started) {
         if (!isCurrent()) return;
+        this._stopWordFallback();
         this.pause();
         if (this.onStatusMessage) this.onStatusMessage('Speech paused. Press Play to start reading.');
+      } else if (isCurrent()) {
+        if (!this._heardSpeech) this._speechPulse = Date.now();
+        this._armWordFallback(textToSpeak, chunk, isCurrent);
       }
     });
   }
@@ -859,22 +914,38 @@ class AudioPlayer {
     const win = doc.defaultView || window;
     if (!win.CSS?.highlights || typeof win.Highlight !== 'function') return;
     const chunk = chunkOverride || this.chunks[this.currentIndex];
-    if (!Number.isInteger(chunk?.textStart)) return;
-    // Speech uses collapsed whitespace. Map its offsets back into the original DOM text.
-    const raw = (element.textContent || '').slice(chunk.textStart, chunk.textEnd);
+    const fullText = element.textContent || '';
+
+    // Build normalized text -> DOM offset map for either the chunk slice or the full element (fallback chunks)
+    const sliceStart = Number.isInteger(chunk?.textStart) ? chunk.textStart : 0;
+    const sliceEnd = Number.isInteger(chunk?.textEnd) ? chunk.textEnd : fullText.length;
+    const raw = fullText.slice(sliceStart, sliceEnd);
     const offsets = [];
     let normalized = '';
     for (let i = 0; i < raw.length; i++) {
       if (/[\u00AD\u200B\u200C\u200D\uFEFF]/.test(raw[i])) continue;
       const char = /\s/.test(raw[i]) ? ' ' : raw[i];
-      if (char === ' ' && normalized.endsWith(' ')) continue;
+      if (char === ' ' && (!normalized.length || normalized.endsWith(' '))) continue;
       normalized += char;
       offsets.push(i);
     }
-    if (normalized !== sentenceText || offsets[charIndex] === undefined) return;
+    while (normalized.endsWith(' ')) {
+      normalized = normalized.slice(0, -1);
+      offsets.pop();
+    }
+
+    let baseOffset = 0;
+    if (!Number.isInteger(chunk?.textStart)) {
+      const idx = normalized.indexOf(sentenceText);
+      if (idx < 0) return;
+      baseOffset = idx;
+    }
+
+    const mappedIndex = baseOffset + charIndex;
+    if (offsets[mappedIndex] === undefined) return;
     const length = charLength || (sentenceText.slice(charIndex).match(/^\S+/)?.[0].length || 1);
-    const last = Math.min(offsets.length - 1, charIndex + length - 1);
-    const range = this._rangeForOffsets(element, chunk.textStart + offsets[charIndex], chunk.textStart + offsets[last] + 1);
+    const last = Math.min(offsets.length - 1, mappedIndex + length - 1);
+    const range = this._rangeForOffsets(element, sliceStart + offsets[mappedIndex], sliceStart + offsets[last] + 1);
     if (range) {
       this._highlightedWindows.add(win);
       win.CSS.highlights.set('learnflow-word', new win.Highlight(range));

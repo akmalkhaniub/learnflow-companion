@@ -13,7 +13,13 @@ class ContentExtractor {
   static EXCLUDED_ANCESTORS = [
     'nav', 'aside', 'footer', 'header', 'script', 'style', 'noscript',
     '#learnflow-player-root',
-    'ql-header', 'ql-drawer', 'ql-sidenav', 'mat-sidenav', 'mat-drawer',
+    'ql-header', 'ql-toolbar', 'ql-sidenav', 'ql-contents-menu', 'ql-menu', 'ql-help', 'ql-feedback',
+    'mat-sidenav', 'mat-drawer',
+    '#help-menu', '#help-submenu', '#help-menu-button', '#app-nav',
+    '.course-toc-cont', '.course-activity-header', '.course-navigation-buttons',
+    '.page-header', '.body-header', '.application-footer',
+    '[class*="help-widget" i]', '[class*="help-panel" i]', '[class*="help-center" i]',
+    '[id*="help-widget" i]', '[aria-label="Help" i]', '[aria-label="Help options" i]',
     '[role="navigation"]', '[role="complementary"]', '[role="banner"]',
     '[role="search"]', '[role="dialog"]', '[role="menu"]', '[role="toolbar"]',
     '[class*="sidebar" i]', '[class*="table-of-contents" i]',
@@ -34,6 +40,9 @@ class ContentExtractor {
     if (host.includes('youtube.com')) {
       return 'youtube';
     }
+    if (this.isActivityLessonUrl(window.location.href)) {
+      return 'html_bundle';
+    }
     return 'generic';
   }
 
@@ -48,6 +57,8 @@ class ContentExtractor {
         return this._extractOReilly();
       case 'google_skills':
         return this._extractGoogleSkills();
+      case 'html_bundle':
+        return this._extractHtmlBundle();
       case 'youtube':
         return this._extractYouTube();
       default:
@@ -213,6 +224,26 @@ class ContentExtractor {
     };
   }
 
+  static _extractHtmlBundle() {
+    const root = document.querySelector('#app') || document.body;
+    let chunks = this._extractChunks(root);
+    if (chunks.length < 4) {
+      const fallback = this._extractVisibleTextFallback(root);
+      if (fallback.length > chunks.length) chunks = fallback;
+    }
+    const title = this._cleanText(document.title || '').trim() || 'Lesson';
+    return {
+      type: 'html_bundle',
+      title,
+      category: 'GoogleSkills',
+      bookTitle: 'Google Skills',
+      chapterTitle: title,
+      url: window.location.href,
+      contentEl: root,
+      chunks
+    };
+  }
+
   static _extractYouTube() {
     const videoTitleEl = document.querySelector('h1.ytd-watch-metadata, #title h1, h1.title');
     const channelEl = document.querySelector('#owner #channel-name, ytd-channel-name a');
@@ -315,10 +346,21 @@ class ContentExtractor {
 
   static _isInChrome(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-    try {
-      if (el.matches(this.EXCLUDED_ANCESTORS) || el.closest(this.EXCLUDED_ANCESTORS)) return true;
-    } catch {
-      return false;
+    let node = el;
+    const seen = new Set();
+    while (node && node.nodeType === Node.ELEMENT_NODE && !seen.has(node)) {
+      seen.add(node);
+      try {
+        if (node.matches(this.EXCLUDED_ANCESTORS)) return true;
+      } catch {
+        return false;
+      }
+      if (node.parentElement) {
+        node = node.parentElement;
+        continue;
+      }
+      const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+      node = root && root.host ? root.host : null;
     }
     const hidden = typeof el.closest === 'function' ? el.closest('[aria-hidden="true"]') : null;
     if (!hidden) return false;
@@ -338,6 +380,64 @@ class ContentExtractor {
    * Controls that move around the course: next, previous, outlines, progress, and download.
    * A sentence inside the lesson is kept.
    */
+  static isHelpSurface(href, title, text) {
+    const url = String(href || '').toLowerCase();
+    const heading = String(title || '').toLowerCase();
+    if (/support\.google\.|feedback\.google|tools\/feedback|productforums|helpcenter|reportingwidget\.google|\/inapp\/|\/help(?:\/|$|\?)/.test(url)) return true;
+    if (/^help\b|help center|help options|how can we help|support center/.test(heading)) return true;
+    const sample = String(text || '').slice(0, 700).toLowerCase();
+    return /how can we help|search help|help center|browse help|popular articles/.test(sample);
+  }
+
+  /**
+   * Google Skills HTML lessons render inside ql-iframe.html-bundle-iframe.
+   * The readable lesson is that cloud-training document, not the course shell.
+   */
+  static isActivityLessonUrl(href) {
+    const url = String(href || '');
+    return /storage\.googleapis\.com/i.test(url) && /cloud-training|cls-html5/i.test(url);
+  }
+
+  static sameFrameDocument(frameHref, activitySrc) {
+    try {
+      const frame = new URL(frameHref);
+      const activity = new URL(activitySrc, frame.origin);
+      return frame.origin === activity.origin && decodeURIComponent(frame.pathname) === decodeURIComponent(activity.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  static activityFrameTarget() {
+    const hosts = this._querySelectorAllDeep(
+      document,
+      'ql-iframe.html-bundle-iframe, .course-activity-content ql-iframe, .course-activity-content iframe, ql-iframe[src*="cloud-training"], iframe[src*="cloud-training"], iframe[src*="cls-html5"]'
+    );
+    for (const el of hosts) {
+      const src = el.getAttribute?.('src') || el.src || '';
+      if (!this.isActivityLessonUrl(src)) continue;
+      return { src, title: el.getAttribute?.('title') || '' };
+    }
+    return null;
+  }
+
+  static chunksFromPlainText(text) {
+    const chunks = [];
+    const seen = new Set();
+    for (const line of String(text || '').split(/\n+/)) {
+      const clean = this._cleanText(line).trim();
+      if (clean.length < 2 || this._isNavigationUtterance(clean)) continue;
+      const pieces = clean.split(/(?<=[.!?])\s+/);
+      for (const piece of (pieces.length ? pieces : [clean])) {
+        const spoken = piece.trim();
+        if (spoken.length < 2 || this._isNavigationUtterance(spoken) || seen.has(spoken)) continue;
+        seen.add(spoken);
+        chunks.push({ type: 'text', text: spoken, element: null, headingLevel: 0 });
+      }
+    }
+    return chunks;
+  }
+
   static _isNavigationUtterance(text) {
     const spoken = (text || '').replace(/\s+/g, ' ').trim();
     if (spoken.length < 2) return true;
@@ -345,7 +445,7 @@ class ContentExtractor {
     if (/^(step|activity|task|page)\s+\d+\s*[:.\-–—]\s+\S.{6,}/i.test(spoken)) return false;
     if (/[.!?]/.test(spoken) && spoken.length > 48) return false;
     const compact = spoken.replace(/[|•·]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (/^(next|previous|prev|back|continue|close|menu|home|contents|table of contents|download( document)?|mark as complete|completed|skip( to content)?|open menu|close menu|show more|show less|copy( link)?|share|print|feedback|sign in|log in|log out|logout|back to course|back to (the )?lab|view course|course outline|lab outline|overview)$/i.test(compact)) return true;
+    if (/^(next|previous|prev|back|continue|close|menu|home|contents|table of contents|download( document)?|mark as complete|completed|skip( to content)?|open menu|close menu|show more|show less|copy( link)?|share|print|feedback|send feedback|report a (problem|bug)|was this helpful|sign in|log in|log out|logout|back to course|back to (the )?lab|view course|course outline|lab outline|overview)$/i.test(compact)) return true;
     if (/^(previous|next)(\s+(page|activity|step|lab|chapter|section|lesson))?$/i.test(compact)) return true;
     if (/^(activity|step|page|section|lesson)\s+\d+(\s+of\s+\d+)?$/i.test(compact)) return true;
     if (/^\d{1,3}\s*%(\s+complete)?$/i.test(compact)) return true;
@@ -572,7 +672,7 @@ class ContentExtractor {
         }
         if (chunks.length > 0) {
           if (!firstBody) firstBody = doc.body;
-          allChunks.push(...chunks);
+          allChunks.push(...chunks.map(chunk => ({ ...chunk, frameWindow: frame.contentWindow })));
         }
       } catch {
         // Cross-origin iframe; handled via postMessage bridge in content_main.js
@@ -877,13 +977,31 @@ class ContentExtractor {
         if (this._cleanText(direct).trim().length >= 2) pushProse(node, direct, directStart);
         direct = '';
       };
+      const isInlineTextEl = (el) => {
+        if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+        if (grouped.has(el) || this._skipReadingNode(el)) return false;
+        const t = el.tagName.toLowerCase();
+        if (!['strong', 'b', 'em', 'i', 'span', 'a', 'code', 'mark', 'abbr', 'sub', 'sup', 'u', 'small', 'kbd', 'cite', 'q'].includes(t)) {
+          return false;
+        }
+        if (t === 'code') {
+          const rawCode = el.textContent || '';
+          if (rawCode.includes('\n') || rawCode.trim().length > 80) return false;
+        }
+        const sh = this._shadowRoot(el);
+        if (sh && this._shadowHasRenderable(sh)) return false;
+        if (el.querySelector('p, div, ul, ol, li, h1, h2, h3, h4, h5, h6, pre, table, blockquote, figure, img, section, article, details, summary, dl, dt, dd')) {
+          return false;
+        }
+        return true;
+      };
       for (const child of source.childNodes) {
         if (child.nodeType === Node.ELEMENT_NODE && child.tagName === 'SLOT') {
           flush();
           const assigned = typeof child.assignedNodes === 'function' ? child.assignedNodes({ flatten: true }) : [];
           const slotKids = assigned.length ? assigned : Array.from(child.childNodes);
           for (const slotChild of slotKids) {
-            if (slotChild.nodeType === Node.TEXT_NODE || slotChild.nodeType === Node.CDATA_SECTION_NODE) {
+            if (slotChild.nodeType === Node.TEXT_NODE || slotChild.nodeType === Node.CDATA_SECTION_NODE || isInlineTextEl(slotChild)) {
               if (!direct) directStart = offset;
               direct += slotChild.textContent || '';
               offset += (slotChild.textContent || '').length;
@@ -896,7 +1014,7 @@ class ContentExtractor {
           }
           continue;
         }
-        if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE) {
+        if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE || isInlineTextEl(child)) {
           if (!direct) directStart = offset;
           direct += child.textContent || '';
           offset += (child.textContent || '').length;

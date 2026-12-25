@@ -87,6 +87,8 @@ class PlayerUI {
             <option value="1.25">1.25x</option>
             <option value="1.4">1.4x</option>
             <option value="1.5">1.5x</option>
+            <option value="1.75">1.75x</option>
+            <option value="2.0">2.0x</option>
           </select>
         </div>
 
@@ -163,6 +165,7 @@ class PlayerUI {
         </div>
 
         <span class="lf-mini-progress" id="lf-progress-text" title="Reading progress">0%</span>
+        <button class="learnflow-btn lf-speed-btn" id="lf-btn-speed" title="Reading speed (click to speed up)">1x</button>
 
         <button class="learnflow-btn lf-step-btn" id="lf-btn-prev" title="Previous sentence (Back)">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"></line><polyline points="5 12 12 5 19 12"></polyline></svg>
@@ -211,6 +214,7 @@ class PlayerUI {
     const prevBtn = this.root.querySelector('#lf-btn-prev');
     const nextBtn = this.root.querySelector('#lf-btn-next');
     const speedSelect = this.root.querySelector('#lf-speed-select');
+    const speedBtn = this.root.querySelector('#lf-btn-speed');
     const sleepSelect = this.root.querySelector('#lf-sleep-select');
     const autoNavToggle = this.root.querySelector('#lf-toggle-autonav');
     const codeWhisperToggle = this.root.querySelector('#lf-toggle-codewhisperer');
@@ -305,10 +309,36 @@ class PlayerUI {
       updateCollapseIcon();
     });
 
-    // Speed
+    // Speed (Smart Bar quick cycle + Settings dropdown)
+    const speedPresets = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+    const formatSpeedLabel = (rate) => `${Number(rate.toFixed(2))}x`;
+    const applySpeedUI = (rate) => {
+      const clamped = Math.min(2.0, Math.max(0.75, parseFloat(rate) || 1.0));
+      if (speedBtn) {
+        speedBtn.textContent = formatSpeedLabel(clamped);
+        speedBtn.title = `Reading speed: ${formatSpeedLabel(clamped)} (click to change)`;
+      }
+      if (speedSelect) {
+        const opts = Array.from(speedSelect.options).map(o => parseFloat(o.value));
+        const closest = opts.reduce((a, b) => Math.abs(b - clamped) < Math.abs(a - clamped) ? b : a);
+        speedSelect.value = closest.toString();
+      }
+    };
+    this._applySpeedUI = applySpeedUI;
+
+    speedBtn?.addEventListener('click', () => {
+      const cur = this.audioPlayer.rate || 1.0;
+      const next = speedPresets.find(r => r > cur + 0.01) ?? speedPresets[0];
+      this.audioPlayer.setRate(next);
+      applySpeedUI(next);
+      chrome.storage.local.set({ learnflow_preferred_rate: next });
+      this.showToast(`Speed: ${formatSpeedLabel(next)}`, 1400);
+    });
+
     speedSelect.addEventListener('change', (e) => {
       const rate = parseFloat(e.target.value);
       this.audioPlayer.setRate(rate);
+      applySpeedUI(rate);
       chrome.storage.local.set({ learnflow_preferred_rate: rate });
     });
 
@@ -560,15 +590,9 @@ class PlayerUI {
     const followToggle = this.root.querySelector('#lf-follow-scroll');
     if (followToggle) followToggle.checked = this.followScroll;
     if (data.learnflow_preferred_rate) {
-      const clamped = Math.min(1.5, Math.max(0.75, parseFloat(data.learnflow_preferred_rate)));
-      const select = this.root.querySelector('#lf-speed-select');
-      if (select) {
-        // Pick closest option in dropdown
-        const opts = Array.from(select.options).map(o => parseFloat(o.value));
-        const closest = opts.reduce((a, b) => Math.abs(b - clamped) < Math.abs(a - clamped) ? b : a);
-        select.value = closest.toString();
-        this.audioPlayer.setRate(clamped);
-      }
+      const clamped = Math.min(2.0, Math.max(0.75, parseFloat(data.learnflow_preferred_rate)));
+      this.audioPlayer.setRate(clamped);
+      this._applySpeedUI?.(clamped);
     }
 
     if (data.learnflow_auto_advance_enabled !== undefined) {
@@ -584,6 +608,10 @@ class PlayerUI {
     chrome.storage.onChanged.addListener((changes) => {
       if (changes.learnflow_theme) {
         this.applyTheme(changes.learnflow_theme.newValue || 'light');
+      }
+      if (changes.learnflow_preferred_rate?.newValue) {
+        const clamped = Math.min(2.0, Math.max(0.75, parseFloat(changes.learnflow_preferred_rate.newValue)));
+        this._applySpeedUI?.(clamped);
       }
     });
   }

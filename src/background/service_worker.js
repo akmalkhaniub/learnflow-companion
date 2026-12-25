@@ -373,6 +373,64 @@ async function recordArchivedItem(payload, localResult, gdriveResult) {
 
 // Handle runtime messages
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.action === 'READ_ALL_FRAMES') {
+    const tabId = sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ frames: [] });
+      return false;
+    }
+    chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        const block = { P: 1, DIV: 1, LI: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, TR: 1, SECTION: 1, ARTICLE: 1, PRE: 1, BR: 1, BLOCKQUOTE: 1 };
+        const skip = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1 };
+        let out = '';
+        const walk = (node) => {
+          if (!node) return;
+          if (node.nodeType === 3) {
+            out += node.textContent || '';
+            return;
+          }
+          if (node.nodeType !== 1 && node.nodeType !== 11) return;
+          if (node.nodeType === 1) {
+            if (skip[node.tagName]) return;
+            const tag = node.tagName || '';
+            const id = (node.id || '').toLowerCase();
+            const cls = typeof node.className === 'string' ? node.className.toLowerCase() : '';
+            const label = (node.getAttribute && (node.getAttribute('aria-label') || '') || '').toLowerCase();
+            const src = tag === 'IFRAME' ? ((node.getAttribute('src') || '') + ' ' + (node.getAttribute('title') || '')).toLowerCase() : '';
+            if (tag === 'QL-HELP' || tag === 'QL-FEEDBACK' || tag === 'QL-TOOLBAR' || tag === 'QL-SIDENAV' || tag === 'QL-CONTENTS-MENU' || tag === 'QL-MENU' || tag === 'FOOTER') return;
+            if (id === 'help-menu' || id === 'help-submenu' || id === 'help-menu-button' || id === 'app-nav') return;
+            if (/course-toc-cont|course-activity-header|course-navigation-buttons|page-header|body-header|application-footer/.test(cls)) return;
+            if (/help-widget|help-panel|help-center|helpcenter|feedback-widget/.test(id + ' ' + cls) || label === 'help' || label === 'help options' || /support\.google|tools\/feedback|help center|reportingwidget\.google|\/inapp\//.test(src)) return;
+            if (block[node.tagName]) out += '\n';
+            if (node.tagName === 'SLOT' && node.assignedNodes) {
+              const assigned = node.assignedNodes({ flatten: true });
+              if (assigned.length) {
+                for (let i = 0; i < assigned.length; i++) walk(assigned[i]);
+                return;
+              }
+            }
+            let shadow = node.shadowRoot || null;
+            try {
+              if (!shadow && chrome.dom && chrome.dom.openOrClosedShadowRoot) shadow = chrome.dom.openOrClosedShadowRoot(node);
+            } catch (err) { /* closed root stays closed */ }
+            if (shadow) walk(shadow);
+          }
+          const kids = node.childNodes || [];
+          for (let i = 0; i < kids.length; i++) walk(kids[i]);
+        };
+        try { walk(document.body); } catch (err) { /* frame refused the walk */ }
+        return { href: location.href, title: document.title || '', text: out.slice(0, 150000) };
+      }
+    }).then((results) => {
+      sendResponse({ frames: (results || []).map(item => item && item.result).filter(Boolean) });
+    }).catch((error) => {
+      sendResponse({ frames: [], error: error.message });
+    });
+    return true;
+  }
+
   if (message.action === 'FETCH_YOUTUBE_WATCH') {
     const videoId = String(message.videoId || '');
     if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
@@ -389,6 +447,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ html: idx === -1 ? '' : html.slice(idx, idx + 80000) });
       } catch (error) {
         sendResponse({ error: error.message });
+      }
+    })();
+    return true;
+  }
+
+  if (message.action === 'FETCH_TRANSCRIPT_TEXT') {
+    const rawUrl = String(message.url || '');
+    (async () => {
+      try {
+        const parsed = new URL(rawUrl);
+        if (!['https:', 'http:'].includes(parsed.protocol)) throw new Error('Invalid transcript URL');
+        const response = await fetch(parsed.href, { signal: AbortSignal.timeout(12000) });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const text = await response.text();
+        sendResponse({ text: text.slice(0, 200000) });
+      } catch (error) {
+        sendResponse({ text: '', error: error.message });
       }
     })();
     return true;
