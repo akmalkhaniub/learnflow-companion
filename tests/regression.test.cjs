@@ -487,3 +487,64 @@ test('Google Skills course pages keep the activity name instead of readme.md', (
   assert.equal(long.pages.length, 30);
   assert.equal(long.truncated, true);
 });
+
+
+test('Unlabeled Diagram figures are skipped silently while real captions read cleanly without prefix', async () => {
+  const {player, spoken} = audioClient(async () => null);
+  player.setQueue([
+    {type: 'figure', caption: 'Diagram', text: 'Figure: Diagram', imgEl: {src: 'data:image/png;base64,YQ=='}},
+    {type: 'text', text: 'Next paragraph stays fluent.'},
+    {type: 'figure', caption: 'Figure 2: Supervisor workflow', text: 'Figure: Figure 2: Supervisor workflow', imgEl: {src: 'data:image/png;base64,YQ=='}}
+  ]);
+  player.play();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0].text, 'Next paragraph stays fluent.');
+  spoken[0].onend();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(spoken.length, 2);
+  assert.equal(spoken[1].text, 'Figure 2: Supervisor workflow');
+  assert.doesNotMatch(spoken[1].text, /Caption only/i);
+});
+
+test('Tables speak row-by-row and chunksToMarkdown formats GFM tables, lists, and skips Diagram filler', () => {
+  const mdCtx = vm.createContext({window: {}});
+  vm.runInContext(readSource('src/utils/markdown_builder.js'), mdCtx);
+  const MarkdownBuilder = mdCtx.window.MarkdownBuilder;
+
+  const rawTable = [
+    'Structural pattern | Failure it evokes | What it does',
+    'Parallelization | High latency | Run independent sub-tasks concurrently',
+    'Verification | Output quality issues | Add a rubric-based critic'
+  ].join('\n');
+  const md = MarkdownBuilder.chunksToMarkdown([
+    {type: 'text', headingLevel: 2, text: 'Structural redesign', blockId: 1},
+    {type: 'text', text: 'First paragraph.', blockId: 2},
+    {type: 'text', text: 'Second paragraph.', blockId: 3},
+    {type: 'text', text: 'Orchestrate and delegate.', isListItem: true, blockId: 4},
+    {type: 'figure', caption: 'Diagram', text: 'Figure: Diagram'},
+    {type: 'table', text: 'Table. Parallelization. Failure it evokes: High latency.', rawTableText: rawTable},
+    {type: 'table', text: 'Verification. Failure it evokes: Output quality issues.', rawTableText: rawTable}
+  ]);
+  assert.match(md, /First paragraph\.\n\nSecond paragraph\./);
+  assert.match(md, /- Orchestrate and delegate\./);
+  assert.doesNotMatch(md, /\*Diagram\*/);
+  assert.match(md, /\| Structural pattern \| Failure it evokes \| What it does \|\n\| --- \| --- \| --- \|/);
+  assert.equal((md.match(/\| Parallelization \|/g) || []).length, 1);
+});
+
+test('UI noise phrases, update banners, and Material icon ligatures are filtered', () => {
+  const ctx = vm.createContext({window: {location: {hostname: 'www.skills.google', href: 'https://www.skills.google/test'}}, document: {documentElement: {lang: 'en'}}, Node: {ELEMENT_NODE: 1, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, DOCUMENT_FRAGMENT_NODE: 11}});
+  vm.runInContext(readSource('src/content/extractor.js'), ctx);
+  vm.runInContext(readSource('src/content/course_extract.js'), ctx);
+  const CE = ctx.window.ContentExtractor;
+  const CourseExtract = ctx.CourseExtract;
+
+  assert.equal(CE._isNavigationUtterance('Send Feedback'), true);
+  assert.equal(CE._isNavigationUtterance('Send feedback about this lesson.'), true);
+  assert.equal(CE._isNavigationUtterance('Click each arrow to reveal content'), true);
+  assert.equal(CE._isNavigationUtterance('Update to the new version'), true);
+  assert.equal(CE._isNavigationUtterance('This lesson explains how to send feedback signals to a critic agent.'), false);
+  assert.equal(CE._cleanText('touch_app Parallelization keyboard_arrow_down').trim(), 'Parallelization');
+  assert.equal(CourseExtract.isWeakTitle('Update to the new version'), true);
+});

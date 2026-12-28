@@ -50,21 +50,36 @@
     window.addEventListener('message', (event) => {
       if (event.data?.type === 'LEARNFLOW_EXTRACT_FRAME') {
         const reqId = event.data.reqId;
-        readNestedFrames(reqId).then((nestedChunks) => {
+        (async () => {
           try {
+            if (typeof LessonWidgets !== 'undefined') {
+              await LessonWidgets.expandAllAccordions(document.body);
+            }
+            const nestedChunks = await readNestedFrames(reqId);
             let chunks = readThisFrame();
             const textSize = list => (list || []).reduce((sum, chunk) => sum + (chunk.text?.length || 0), 0);
             if (textSize(nestedChunks) > textSize(chunks) + 40) chunks = nestedChunks;
             frameChunks = chunks;
-            const serializable = chunks.map((c, idx) => ({
-              type: c.type || 'text',
-              text: c.text,
-              lang: c.lang || '',
-              caption: c.caption || '',
-              rawTableText: c.rawTableText || '',
-              headingLevel: c.headingLevel || 0,
-              frameChunkIndex: idx
-            }));
+            const elementIds = new Map();
+            let nextBlockId = 1;
+            const serializable = chunks.map((c, idx) => {
+              let blockId = c.blockId ?? null;
+              if (blockId === null && c.element) {
+                if (!elementIds.has(c.element)) elementIds.set(c.element, nextBlockId++);
+                blockId = elementIds.get(c.element);
+              }
+              return {
+                type: c.type || 'text',
+                text: c.text,
+                lang: c.lang || '',
+                caption: c.caption || '',
+                rawTableText: c.rawTableText || '',
+                headingLevel: c.headingLevel || 0,
+                isListItem: !!c.isListItem,
+                blockId,
+                frameChunkIndex: idx
+              };
+            });
             const textLength = serializable.reduce((sum, c) => sum + (c.text?.length || 0), 0);
             replyToParent({
               type: 'LEARNFLOW_FRAME_CHUNKS',
@@ -76,7 +91,7 @@
               chunks: serializable
             });
           } catch { /* this frame had no readable lesson */ }
-        }).catch(() => {});
+        })();
       } else if (event.data?.type === 'LEARNFLOW_HIGHLIGHT_FRAME_CHUNK') {
         try {
           const c = frameChunks[event.data.chunkIndex];
@@ -344,6 +359,10 @@
     if (force || !extractedData || lastExtractedUrl !== getCanonicalUrl() || !extractedData.chunks?.length || needsFrameRetry) {
       mainContentFrameWindow = null;
       extractedData = ContentExtractor.extract();
+      if (typeof LessonWidgets !== 'undefined' && extractedData?.contentEl) {
+        const opened = await LessonWidgets.expandAllAccordions(extractedData.contentEl);
+        if (opened > 0) extractedData = ContentExtractor.extract();
+      }
 
       const activity = ContentExtractor.activityFrameTarget();
       const topTextLen = (extractedData.chunks || []).reduce((s, c) => s + (c.text?.length || 0), 0);
@@ -521,6 +540,10 @@
             contentRoot = root;
             bestLen = len;
           }
+        }
+
+        if (typeof LessonWidgets !== 'undefined' && contentRoot) {
+          await LessonWidgets.expandAllAccordions(contentRoot);
         }
 
         let { markdown: mdContent, images } = await MarkdownBuilder.elementToMarkdownWithAssets(contentRoot, {

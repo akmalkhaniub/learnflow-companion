@@ -42,6 +42,12 @@ class MarkdownBuilder {
       '[class*="sidebar" i]', '[class*="toc" i]', '[class*="drawer" i]',
       '[data-testid*="toc" i]', '[data-testid*="sidebar" i]',
       '[class*="copy-button" i]', '[class*="copyButton" i]',
+      '.material-icons', '.material-icons-outlined', '.material-icons-round', '.material-icons-sharp', '.material-icons-two-tone',
+      '[class*="material-symbols" i]', 'mat-icon', 'ql-icon', 'iron-icon',
+      'devsite-actions', 'devsite-feature-tooltip', 'devsite-bookmark', 'devsite-llm-tools',
+      'devsite-toc', 'devsite-content-footer', 'devsite-feedback', 'devsite-page-rating',
+      '.devsite-article-meta', '.devsite-content-footer', '.devsite-banner', '.nocontent', '[data-nosnippet]',
+      '[class*="feedback" i]', '[aria-label*="feedback" i]',
       '.ad', '.ads', '.sr-only', '.visually-hidden'
     ];
 
@@ -139,7 +145,7 @@ class MarkdownBuilder {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
     if (node.id === 'learnflow-player-root') return true;
     const tag = node.tagName.toLowerCase();
-    if (['script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe', 'button', 'input', 'select', 'textarea'].includes(tag)) {
+    if (['script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe', 'button', 'input', 'select', 'textarea', 'mat-icon', 'ql-icon', 'iron-icon'].includes(tag)) {
       return true;
     }
     try {
@@ -149,6 +155,12 @@ class MarkdownBuilder {
         '[class*="sidebar" i]', '[class*="toc" i]', '[class*="drawer" i]',
         '[data-testid*="toc" i]', '[data-testid*="sidebar" i]',
         '[class*="copy-button" i]', '[class*="copyButton" i]',
+        '.material-icons', '.material-icons-outlined', '.material-icons-round', '.material-icons-sharp', '.material-icons-two-tone',
+        '[class*="material-symbols" i]',
+        'devsite-actions', 'devsite-feature-tooltip', 'devsite-bookmark', 'devsite-llm-tools',
+        'devsite-toc', 'devsite-content-footer', 'devsite-feedback', 'devsite-page-rating',
+        '.devsite-article-meta', '.devsite-content-footer', '.devsite-banner', '.nocontent', '[data-nosnippet]',
+        '[class*="feedback" i]', '[aria-label*="feedback" i]',
         '.ad', '.ads', '.sr-only', '.visually-hidden'
       ].join(','))) return true;
     } catch { /* unusual element */ }
@@ -187,6 +199,23 @@ class MarkdownBuilder {
     visit(root);
   }
 
+  static _formatPipeTable(rawTableText) {
+    const lines = String(rawTableText || '')
+      .split(/\n+/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    if (lines.length < 2) return lines.join('\n');
+    const rows = lines.map(line => line.split(/\s*\|\s*/).map(cell => cell.replace(/\|/g, '\\|').trim()));
+    const colCount = Math.max(...rows.map(r => r.length));
+    const pad = (row) => {
+      const copy = row.slice();
+      while (copy.length < colCount) copy.push('');
+      return `| ${copy.join(' | ')} |`;
+    };
+    const sep = `| ${Array(colCount).fill('---').join(' | ')} |`;
+    return [pad(rows[0]), sep, ...rows.slice(1).map(pad)].join('\n');
+  }
+
   /**
    * Turn the reader's ordered chunks into Markdown when the DOM copy missed the article
    * (closed shadow roots, or the lesson living in another frame).
@@ -194,9 +223,12 @@ class MarkdownBuilder {
   static chunksToMarkdown(chunks) {
     const blocks = [];
     let buf = null;
+    let lastTableRaw = null;
     const flush = () => {
       if (!buf) return;
-      blocks.push(buf.kind === 'h' ? `${'#'.repeat(buf.level)} ${buf.text}` : buf.text);
+      if (buf.kind === 'h') blocks.push(`${'#'.repeat(buf.level)} ${buf.text}`);
+      else if (buf.kind === 'li') blocks.push(`- ${buf.text}`);
+      else blocks.push(buf.text);
       buf = null;
     };
 
@@ -205,26 +237,43 @@ class MarkdownBuilder {
       if (!text && chunk?.type !== 'figure') continue;
       if (chunk.type === 'code') {
         flush();
+        lastTableRaw = null;
         blocks.push('```' + (chunk.lang || '') + '\n' + text + '\n```');
       } else if (chunk.type === 'table') {
         flush();
-        blocks.push((chunk.rawTableText || text).trim());
+        const raw = (chunk.rawTableText || text).trim();
+        if (raw && raw !== lastTableRaw) {
+          lastTableRaw = raw;
+          blocks.push(chunk.rawTableText ? this._formatPipeTable(raw) : raw);
+        }
       } else if (chunk.type === 'figure') {
         flush();
-        const caption = (chunk.caption || text || 'Figure').trim();
-        blocks.push(`*${caption}*`);
+        lastTableRaw = null;
+        const caption = (chunk.caption || text || '').replace(/^figure:\s*/i, '').trim();
+        if (caption && !/^(diagram|illustration|image|figure|graphic|icon|photo|picture)$/i.test(caption)) {
+          blocks.push(`*${caption}*`);
+        }
       } else if (chunk.headingLevel) {
-        if (buf?.kind === 'h' && buf.level === chunk.headingLevel && buf.element === chunk.element) {
+        lastTableRaw = null;
+        const blockKey = chunk.blockId ?? chunk.element ?? null;
+        if (buf?.kind === 'h' && buf.level === chunk.headingLevel && blockKey !== null && buf.blockKey === blockKey) {
           buf.text += ' ' + text;
         } else {
           flush();
-          buf = { kind: 'h', level: chunk.headingLevel, text, element: chunk.element || null };
+          buf = { kind: 'h', level: chunk.headingLevel, text, blockKey };
         }
-      } else if (buf?.kind === 'p' && buf.element === (chunk.element || null)) {
-        buf.text += ' ' + text;
       } else {
-        flush();
-        buf = { kind: 'p', text, element: chunk.element || null };
+        lastTableRaw = null;
+        const blockKey = chunk.blockId ?? chunk.element ?? null;
+        const kind = chunk.isListItem ? 'li' : 'p';
+        if (buf?.kind === kind && blockKey !== null && buf.blockKey === blockKey) {
+          buf.text += ' ' + text;
+        } else if (buf?.kind === 'p' && kind === 'p' && blockKey === null && buf.blockKey === null) {
+          buf.text += ' ' + text;
+        } else {
+          flush();
+          buf = { kind, text, blockKey };
+        }
       }
     }
     flush();
@@ -235,6 +284,7 @@ class MarkdownBuilder {
     return (text || '')
       .replace(/[\u00AD\u200B\u200C\u200D\uFEFF]/g, '') // Strip invisible soft hyphens & zero-width chars
       .replace(/\u00A0/g, ' ') // Non-breaking spaces -> normal space
+      .replace(/\b(?:touch_app|keyboard_arrow_(?:down|up|left|right)|expand_(?:more|less)|chevron_(?:right|left)|arrow_drop_(?:down|up)|content_copy|open_in_new|info_outline|help_outline|check_circle_outline|play_circle_outline)\b/g, ' ')
       .replace(/\s+/g, ' ');
   }
 

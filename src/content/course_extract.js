@@ -18,6 +18,7 @@ class CourseExtract {
     const cleaned = (title || '').trim().replace(/\.md$/i, '').replace(/\s+/g, ' ');
     if (this.isGeneric(cleaned)) return true;
     if (/^(overview|introduction|intro|objectives|prerequisites|prerequisite|summary|congratulations|lab information|setup and requirements|contents|table of contents)$/i.test(cleaned)) return true;
+    if (/^(update to the new version|new version available|switch to (the )?new version|send feedback|give feedback|click each arrow to reveal content|skip to (main )?content|loading\.{0,3})$/i.test(cleaned)) return true;
     if (/^(task|step)\s+\d+\b/i.test(cleaned)) return true;
     if (/^activity\s+\d+\s+of\s+\d+$/i.test(cleaned)) return true;
     if (/^[A-Z]{2,12}\d{2,6}$/.test(cleaned)) return true;

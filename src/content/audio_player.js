@@ -433,7 +433,7 @@ class AudioPlayer {
       textToSpeak = chunk.spokenText;
     }
 
-    // 2. FIGURE / DIAGRAM -> Gemini Vision Narration or Caption
+    // 2. FIGURE / DIAGRAM -> Gemini Vision Narration or meaningful caption (skip generic "Diagram" filler)
     else if (chunk.type === 'figure') {
       if (!this.figureNarrationEnabled) {
         this.currentIndex++;
@@ -445,25 +445,26 @@ class AudioPlayer {
       const description = await this._awaitWithTimeout(this._describeFigure(chunk), 15000, null);
       if (!isCurrent()) return;
       if (description && this.onStatusMessage) this.onStatusMessage('Figure explanation ready: image and nearby context analyzed.');
-      if (!description && this.onStatusMessage) this.onStatusMessage(chunk.figureError || 'Figure explanation unavailable. Reading caption only.');
-      textToSpeak = description || `Caption only: ${chunk.caption || chunk.text}.`;
+      if (!description) {
+        const cleanCaption = String(chunk.caption || '').replace(/^figure:\s*/i, '').trim();
+        const isGenericCaption = !cleanCaption || /^(diagram|illustration|image|figure|graphic|icon|photo|picture)$/i.test(cleanCaption);
+        if (this.onStatusMessage) {
+          this.onStatusMessage(chunk.figureError || (isGenericCaption ? 'Skipped unlabeled diagram.' : 'Reading figure caption.'));
+        }
+        if (isGenericCaption) {
+          this.currentIndex++;
+          this._speakChunk(this.currentIndex);
+          return;
+        }
+        textToSpeak = cleanCaption;
+      } else {
+        textToSpeak = description;
+      }
     }
 
-    // 3. TABLE -> Gemini Table Summary or Clean Structured Row Reading
+    // 3. TABLE -> Clean row-by-row structured reading (never replaced with vague paraphrase)
     else if (chunk.type === 'table') {
-      if (!chunk.spokenText) {
-        let tableSummary = null;
-        if (typeof AIRouter !== 'undefined' && chunk.rawTableText) {
-          const status = await AIRouter.isAvailable();
-          if (status.available) {
-            this._signal('waiting', 'Summarizing this table…');
-            tableSummary = await this._awaitWithTimeout(AIRouter.summarizeTable(chunk.rawTableText), 12000, null);
-          }
-        }
-        if (!isCurrent()) return;
-        chunk.spokenText = tableSummary || chunk.text;
-      }
-      textToSpeak = chunk.spokenText;
+      textToSpeak = chunk.spokenText || chunk.text;
     }
 
     if (!isCurrent()) return;

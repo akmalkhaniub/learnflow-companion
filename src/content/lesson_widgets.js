@@ -53,10 +53,20 @@ class LessonWidgets {
     }
 
     for (const el of this.deep(root, '[aria-expanded="false"]')) {
-      if (!el.matches?.('button, summary, [role="button"], a, mat-expansion-panel-header, .accordion-button, .blocks-accordion__header')) continue;
+      if (!el.matches?.('button, summary, [role="button"], a, mat-expansion-panel-header, .accordion-button, .blocks-accordion__header, [class*="accordion" i]')) continue;
+      if (el.getAttribute('role') === 'tab' || el.getAttribute('aria-haspopup')) continue;
       const id = el.getAttribute('aria-controls');
       const panel = (id && (el.getRootNode?.()?.getElementById?.(id) || document.getElementById(id))) || el.nextElementSibling;
       add(el, panel, 'expand');
+    }
+
+    // Google Skills / Material accordions ("Click each arrow to reveal content" with keyboard_arrow_down / expand_more)
+    for (const icon of this.deep(root, '.material-icons, .material-icons-outlined, .material-icons-round, [class*="material-symbols" i], mat-icon, ql-icon, i, span')) {
+      const iconText = (icon.textContent || '').trim();
+      if (!/^(keyboard_arrow_down|expand_more|arrow_drop_down)$/i.test(iconText)) continue;
+      const trigger = icon.closest?.('button, [role="button"], summary, mat-expansion-panel-header, [class*="accordion" i], [class*="expand" i], [class*="collapse" i], [class*="toggle" i], [class*="header" i], [class*="title" i]') || icon.parentElement;
+      if (!trigger || trigger.getAttribute?.('aria-expanded') === 'true') continue;
+      add(trigger, trigger.nextElementSibling || trigger.parentElement, 'expand');
     }
 
     for (const card of this.deep(root, '.flashcard, .flip-card, [class*="flashcard" i], [class*="flip-card" i], [class*="flipcard" i], ql-flashcard, [data-flip]')) {
@@ -71,6 +81,30 @@ class LessonWidgets {
     }
 
     return steps[0] || null;
+  }
+
+  /**
+   * Non-destructively open all collapsed accordions / <details> inside a lesson root
+   * so hidden reveal-on-click text is captured for both speech and Markdown notes.
+   */
+  static async expandAllAccordions(root) {
+    if (!root) return 0;
+    let opened = 0;
+    for (let i = 0; i < this.MAX_STEPS; i++) {
+      const step = this.nextStep(root);
+      if (!step || (step.kind !== 'details' && step.kind !== 'expand')) break;
+      this.markOpened(step);
+      if (step.kind === 'details' && step.panel) {
+        step.panel.open = true;
+      } else {
+        try { step.trigger.click(); } catch { /* ignore */ }
+      }
+      opened++;
+    }
+    if (opened > 0) {
+      await new Promise(resolve => setTimeout(resolve, 220));
+    }
+    return opened;
   }
 
   static markOpened(step) {

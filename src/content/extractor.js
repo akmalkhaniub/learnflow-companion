@@ -11,9 +11,14 @@
  */
 class ContentExtractor {
   static EXCLUDED_ANCESTORS = [
-    'nav', 'aside', 'footer', 'header', 'script', 'style', 'noscript',
+    'nav', 'aside', 'footer', 'body > header', 'header[role="banner"]', 'devsite-header', '.site-header',
+    'script', 'style', 'noscript',
     '#learnflow-player-root',
     'ql-header', 'ql-toolbar', 'ql-sidenav', 'ql-contents-menu', 'ql-menu', 'ql-help', 'ql-feedback',
+    'devsite-actions', 'devsite-feature-tooltip', 'devsite-bookmark', 'devsite-llm-tools',
+    'devsite-toc', 'devsite-content-footer', 'devsite-feedback', 'devsite-page-rating',
+    'devsite-book-nav', 'devsite-page-nav', 'devsite-banner',
+    '.devsite-article-meta', '.devsite-content-footer', '.devsite-banner', '.nocontent', '[data-nosnippet]',
     'mat-sidenav', 'mat-drawer',
     '#help-menu', '#help-submenu', '#help-menu-button', '#app-nav',
     '.course-toc-cont', '.course-activity-header', '.course-navigation-buttons',
@@ -26,6 +31,9 @@ class ContentExtractor {
     '.toc', '[class^="toc-" i]', '[class*="-toc" i]', '[class*=" toc-" i]',
     '[class*="breadcrumb" i]',
     '[data-testid*="toc" i]', '[data-testid*="sidebar" i]', '[data-testid*="nav" i]',
+    '.material-icons', '.material-icons-outlined', '.material-icons-round', '.material-icons-sharp', '.material-icons-two-tone',
+    '[class*="material-symbols" i]', 'mat-icon', 'ql-icon', 'iron-icon',
+    '[class*="feedback" i]', '[aria-label*="feedback" i]',
     '.sr-only', '.visually-hidden'
   ].join(', ');
 
@@ -264,6 +272,8 @@ class ContentExtractor {
 
   static _extractGeneric() {
     const contentSelectors = [
+      'article.devsite-article',
+      '.devsite-article-body',
       'article',
       '[role="main"]',
       'main',
@@ -299,8 +309,8 @@ class ContentExtractor {
 
     const innerHeading = contentEl ? this._querySelectorAllDeep(contentEl, 'h1, h2, h3')[0] : null;
     const title = innerHeading
-      ? this._cleanText(innerHeading.textContent).trim()
-      : (this._querySelectorAllDeep(document, 'h1')[0]?.textContent?.trim() || document.title);
+      ? this._cleanText(this._rawElementText(innerHeading)).trim()
+      : (this._cleanText(this._rawElementText(this._querySelectorAllDeep(document, 'h1')[0])).trim() || document.title);
 
     return {
       type: 'generic',
@@ -443,15 +453,22 @@ class ContentExtractor {
     if (spoken.length < 2) return true;
     if (spoken.length > 110) return false;
     if (/^(step|activity|task|page)\s+\d+\s*[:.\-–—]\s+\S.{6,}/i.test(spoken)) return false;
-    if (/[.!?]/.test(spoken) && spoken.length > 48) return false;
-    const compact = spoken.replace(/[|•·]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (/^(next|previous|prev|back|continue|close|menu|home|contents|table of contents|download( document)?|mark as complete|completed|skip( to content)?|open menu|close menu|show more|show less|copy( link)?|share|print|feedback|send feedback|report a (problem|bug)|was this helpful|sign in|log in|log out|logout|back to course|back to (the )?lab|view course|course outline|lab outline|overview)$/i.test(compact)) return true;
+    if (/[.!?]/.test(spoken) && spoken.length > 56) return false;
+    const compact = spoken
+      .replace(/[|•·]/g, ' ')
+      .replace(/[.!?:]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (/^(next|previous|prev|back|continue|close|menu|home|contents|table of contents|download( document)?|mark as complete|completed|incomplete|skip( to (main )?content)?|open menu|close menu|show more|show less|expand all|collapse all|copy( link| code)?|copied( to clipboard)?|share|print|feedback|send feedback|give feedback|report a (problem|bug|issue)|was this helpful|rate this (lesson|course|lab|page|activity)|help center|contact support|get help|sign in|log in|log out|logout|back to course|back to (the )?lab|view course|course outline|lab outline|overview|dismiss|got it|open in new tab|play video|mute|unmute|fullscreen)$/i.test(compact)) return true;
+    if (/^(send|give)\s+feedback\b/i.test(compact)) return true;
+    if (/^(update to the new version|new version available|switch to (the )?new version)\b/i.test(compact)) return true;
+    if (/^(click|select|tap|press)\s+(each|the|an|any|on)?\s*(arrow|arrows|card|cards|tab|tabs|item|items|box|boxes|button|buttons|heading|headings|tile|tiles|icon|icons|here)\b.*\b(reveal|expand|view|see|flip|open|learn|show)\b/i.test(compact)) return true;
     if (/^(previous|next)(\s+(page|activity|step|lab|chapter|section|lesson))?$/i.test(compact)) return true;
     if (/^(activity|step|page|section|lesson)\s+\d+(\s+of\s+\d+)?$/i.test(compact)) return true;
     if (/^\d{1,3}\s*%(\s+complete)?$/i.test(compact)) return true;
     if (/^\d+\s*(\/|of)\s*\d+$/i.test(compact)) return true;
     if (/^\d+\s*(min|mins|minutes|hr|hrs|hours)$/i.test(compact)) return true;
-    const token = /^(next|previous|prev|back|continue|menu|home|download|document|complete|completed|skip|copy|share|close|outline|contents|page|activity|lab|course|step|section|lesson|to|the|of|as|mark|and|a)$/i;
+    const token = /^(next|previous|prev|back|continue|menu|home|download|document|complete|completed|skip|copy|share|close|outline|contents|page|activity|lab|course|step|section|lesson|feedback|send|to|the|of|as|mark|and|a)$/i;
     const words = compact.split(' ');
     return words.length > 0 && words.length <= 5 && words.every(word => token.test(word.replace(/[^a-z0-9%]/gi, '')));
   }
@@ -622,6 +639,7 @@ class ContentExtractor {
     return (text || '')
       .replace(/[\u00AD\u200B\u200C\u200D\uFEFF]/g, '')
       .replace(/\u00A0/g, ' ')
+      .replace(/\b(?:touch_app|keyboard_arrow_(?:down|up|left|right)|expand_(?:more|less)|chevron_(?:right|left)|arrow_drop_(?:down|up)|content_copy|open_in_new|info_outline|help_outline|check_circle_outline|play_circle_outline)\b/g, ' ')
       .replace(/\s+/g, ' ');
   }
 
@@ -863,7 +881,8 @@ class ContentExtractor {
       const isHeading = /^h[1-6]$/.test(tag);
       visitedNodes.add(el);
 
-      const text = this._cleanText(el.textContent).trim();
+      const rawText = this._rawElementText(el);
+      const text = this._cleanText(rawText).trim();
       if (!text || text.length < 3) return;
 
       // Prevent reading duplicate headings twice (e.g. header + markdown body or slotted duplicates)
@@ -874,10 +893,12 @@ class ContentExtractor {
       }
 
       // Keep exact DOM offsets so repeated sentences and inline markup highlight correctly.
-      const rawText = el.textContent || '';
+      // Replace source HTML line breaks with equal-length spaces so Intl.Segmenter doesn't
+      // chop hard-wrapped paragraphs (e.g. Google Cloud Docs) mid-sentence.
+      const segText = rawText.replace(/\r?\n/g, m => ' '.repeat(m.length));
       const sentences = typeof Intl.Segmenter === 'function'
-        ? Array.from(new Intl.Segmenter(document.documentElement.lang || 'en', { granularity: 'sentence' }).segment(rawText))
-        : Array.from(rawText.matchAll(/[^.!?]+(?:[.!?]+(?:["”’']+)?(?=\s|$)|$)/g), match => ({ segment: match[0], index: match.index }));
+        ? Array.from(new Intl.Segmenter(document.documentElement.lang || 'en', { granularity: 'sentence' }).segment(segText))
+        : Array.from(segText.matchAll(/[^.!?]+(?:[.!?]+(?:["”’']+)?(?=\s|$)|$)/g), match => ({ segment: match[0], index: match.index }));
       for (const sentence of sentences) {
         const leading = sentence.segment.length - sentence.segment.trimStart().length;
         const trimmed = sentence.segment.trim();
@@ -888,6 +909,7 @@ class ContentExtractor {
           text: spoken,
           element: el,
           headingLevel: isHeading ? parseInt(tag[1], 10) : 0,
+          isListItem: tag === 'li',
           textStart: sentence.index + leading,
           textEnd: sentence.index + leading + trimmed.length
         });
@@ -915,9 +937,10 @@ class ContentExtractor {
     const seen = new Set();
 
     const pushProse = (element, raw, baseOffset) => {
+      const segRaw = String(raw || '').replace(/\r?\n/g, m => ' '.repeat(m.length));
       const pieces = typeof Intl.Segmenter === 'function'
-        ? Array.from(new Intl.Segmenter(element.ownerDocument?.documentElement?.lang || 'en', { granularity: 'sentence' }).segment(raw))
-        : Array.from(raw.matchAll(/[^.!?]+(?:[.!?]+(?:["”’']+)?(?=\s|$)|$)/g), match => ({ segment: match[0], index: match.index }));
+        ? Array.from(new Intl.Segmenter(element.ownerDocument?.documentElement?.lang || 'en', { granularity: 'sentence' }).segment(segRaw))
+        : Array.from(segRaw.matchAll(/[^.!?]+(?:[.!?]+(?:["”’']+)?(?=\s|$)|$)/g), match => ({ segment: match[0], index: match.index }));
       for (const sentence of pieces) {
         const leading = sentence.segment.length - sentence.segment.trimStart().length;
         const trimmed = sentence.segment.trim();
@@ -1037,11 +1060,39 @@ class ContentExtractor {
     return ordered.filter(chunk => chunk.type !== 'text' || !this._isNavigationUtterance(chunk.text));
   }
 
+  static _rawElementText(el) {
+    if (!el) return '';
+    // Fast path: if no excluded chrome/tooltip child lives inside el, return raw textContent
+    // verbatim so character offsets match DOM text nodes 1-to-1 for word highlighting.
+    const hasExcludedChild = typeof el.querySelector === 'function' && !!el.querySelector(
+      'devsite-actions, devsite-feature-tooltip, devsite-bookmark, devsite-llm-tools, .nocontent, [data-nosnippet], .material-icons, [class*="material-symbols" i], mat-icon, ql-icon, .sr-only, .visually-hidden'
+    );
+    if (!hasExcludedChild) return el.textContent || '';
+    // Replace excluded child characters with equal-length spaces so DOM offsets stay aligned!
+    let out = '';
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE) {
+        out += node.textContent || '';
+        return;
+      }
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node !== el && this._isInChrome(node)) {
+          out += ' '.repeat((node.textContent || '').length);
+          return;
+        }
+        for (const child of node.childNodes) walk(child);
+      }
+    };
+    walk(el);
+    return out;
+  }
+
   static _skipReadingNode(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
     if (el.id === 'learnflow-player-root') return true;
     const tag = el.tagName.toLowerCase();
-    if (['script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe', 'button', 'input', 'select', 'textarea', 'svg', 'canvas', 'video', 'audio', 'template'].includes(tag)) return true;
+    if (['script', 'style', 'noscript', 'nav', 'footer', 'aside', 'iframe', 'button', 'input', 'select', 'textarea', 'svg', 'canvas', 'video', 'audio', 'template', 'mat-icon', 'ql-icon', 'iron-icon'].includes(tag)) return true;
     return this._isInChrome(el) || this._isNavigationBlock(el) || this._isLinkMenu(el) || this._isHiddenFromReading(el);
   }
 
@@ -1081,22 +1132,21 @@ class ContentExtractor {
     const body = matrix.slice(1);
     const spokenParts = [];
     const describe = (row) => row.map((val, colIdx) => {
+      if (!val) return '';
+      if (colIdx === 0 && row.length > 1) return val;
       const h = headers[colIdx] || `Column ${colIdx + 1}`;
-      return val ? `${h}: ${val}` : '';
+      return `${h}: ${val}`;
     }).filter(Boolean).join('. ');
 
     if (!body.length) {
       const headerLine = headers.filter(Boolean).join(', ');
       if (headerLine) spokenParts.push(`Table. ${headerLine}`);
     } else {
-      for (let start = 0; start < body.length; start += 8) {
-        const parts = [start === 0 ? 'Table summary.' : 'Table continued.'];
-        for (const row of body.slice(start, start + 8)) {
-          const rowDesc = describe(row);
-          if (rowDesc) parts.push(rowDesc);
-        }
-        if (parts.length > 1) spokenParts.push(parts.join(' '));
-      }
+      body.forEach((row, idx) => {
+        const rowDesc = describe(row);
+        if (!rowDesc) return;
+        spokenParts.push(idx === 0 ? `Table. ${rowDesc}.` : `${rowDesc}.`);
+      });
     }
 
     const rawTableText = matrix.map(r => r.join(' | ')).join('\n');
